@@ -43,12 +43,9 @@ def save_config(config):
         json.dump(config, f, indent=2)
 
 def parse_rsstrp(url):
-    """Parse rsstrp://site.tar.go/page or site.tar.go/page"""
     url = url.strip()
     if url.startswith("rsstrp://"):
         url = url[9:]
-
-    # Handle .tar.go suffix
     if ".tar.go" in url:
         parts = url.split("/", 1)
         site = parts[0].replace(".tar.go", "")
@@ -57,18 +54,14 @@ def parse_rsstrp(url):
         parts = url.split("/", 1)
         site = parts[0]
         page = parts[1] if len(parts) > 1 else "index"
-
     return site, page
 
 def build_raw_url(user, repo, branch, site, page):
     return RAW_URL.format(user=user, repo=repo, branch=branch, site=site, page=page)
 
 def fetch(url):
-    """Fetch content from raw GitHub URL"""
     try:
-        req = urllib.request.Request(url, headers={
-            "User-Agent": "RSSTRP-Client/1.0"
-        })
+        req = urllib.request.Request(url, headers={"User-Agent": "RSSTRP-Client/1.0"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             return resp.read().decode("utf-8"), resp.status
     except urllib.error.HTTPError as e:
@@ -79,31 +72,22 @@ def fetch(url):
         return f"Error: {e}", 0
 
 def render_markdown(md_text):
-    """Render Markdown as styled terminal text"""
     lines = md_text.split("\n")
     output = []
     in_code = False
-    code_lang = ""
-
     for line in lines:
         stripped = line.strip()
-
-        # Code blocks
         if stripped.startswith("```"):
             if in_code:
                 in_code = False
                 output.append("")
             else:
                 in_code = True
-                code_lang = stripped[3:].strip()
-                output.append(f"\033[90m{'─' * 40} {code_lang or 'code'} ──\033[0m")
+                output.append(f"    \033[90m{'─' * 40} code ──\033[0m")
             continue
-
         if in_code:
             output.append(f"    \033[36m{line}\033[0m")
             continue
-
-        # Headers
         if stripped.startswith("# "):
             output.append(f"\n\033[1;35m{'═' * 50}\033[0m")
             output.append(f"\033[1;35m  {stripped[2:].upper()}\033[0m")
@@ -114,7 +98,6 @@ def render_markdown(md_text):
             output.append(f"\033[1;36m    • {stripped[4:]}\033[0m")
         elif stripped.startswith("#### "):
             output.append(f"\033[1;32m      › {stripped[5:]}\033[0m")
-        # Lists
         elif stripped.startswith("- "):
             output.append(f"    \033[0;32m  ●\033[0m {stripped[2:]}")
         elif stripped.startswith("* "):
@@ -123,13 +106,10 @@ def render_markdown(md_text):
             num = re.match(r'^(\d+)\.', stripped).group(1)
             text = stripped[len(num)+2:]
             output.append(f"    \033[0;33m  {num}.\033[0m {text}")
-        # Blockquote
         elif stripped.startswith("> "):
             output.append(f"  \033[90m│\033[0m \033[3m{stripped[2:]}\033[0m")
-        # Horizontal rule
         elif stripped == "---" or stripped == "***":
             output.append(f"\033[90m{'─' * 50}\033[0m")
-        # Links
         elif "[" in stripped and "](" in stripped:
             def replace_link(m):
                 text = m.group(1)
@@ -140,53 +120,40 @@ def render_markdown(md_text):
                     return f"\033[1;34m[{text}]\033[0m (\033[4;36m{url}\033[0m)"
             rendered = re.sub(r'\[([^\]]+)\]\(([^\)]+)\)', replace_link, stripped)
             output.append(f"  {rendered}")
-        # Bold/italic inline
         elif stripped:
             line = stripped
-            # Bold **text**
             line = re.sub(r'\*\*(.+?)\*\*', r'\033[1m\1\033[0m', line)
-            # Italic *text* (but not inside words)
             line = re.sub(r'(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)', r'\033[3m\1\033[0m', line)
-            # Inline code `code`
             line = re.sub(r'`([^`]+)`', r'\033[36m`\1`\033[0m', line)
             output.append(f"  {line}")
         else:
             output.append("")
-
     return "\n".join(output)
 
 def browse(url, config):
     site, page = parse_rsstrp(url)
     node = config.get("default_node")
-
     if not node:
         print("\033[1;31m✗ No default node configured\033[0m")
-        print("Use: rsstrp node add <name> <github-user> <repo> [branch]")
-        print("Then: rsstrp node use <name>")
+        print("Use: python rsstrp.py node add <name> <github-user> <repo>")
+        print("Then: python rsstrp.py node use <name>")
         return
-
     node_info = config["nodes"].get(node)
     if not node_info:
         print(f"\033[1;31m✗ Node '{node}' not found\033[0m")
         return
-
     user = node_info["user"]
     repo = node_info["repo"]
     branch = node_info.get("branch", "main")
-
     raw_url = build_raw_url(user, repo, branch, site, page)
-
     print(f"\033[90mFetching rsstrp://{site}.tar.go/{page}...\033[0m")
     content, status = fetch(raw_url)
-
     if status == 200 and content:
-        # Add to history
         entry = f"rsstrp://{site}.tar.go/{page}"
         if entry not in config["history"]:
             config["history"].insert(0, entry)
             config["history"] = config["history"][:50]
             save_config(config)
-
         print(f"\n\033[1;32m✓ rsstrp://{site}.tar.go/{page}\033[0m")
         print(f"\033[90m  via github.com/{user}/{repo} ({branch})\033[0m\n")
         print(render_markdown(content))
@@ -201,24 +168,32 @@ def browse(url, config):
             print(content)
 
 def main():
+    # FIX: argparse positional "url" steals subcommand names like "node", "bookmark", "history"
+    # Detect if user is invoking a subcommand and suppress the url positional in that case.
+    COMMANDS = {"node", "bookmark", "history"}
+    has_subcommand = len(sys.argv) > 1 and sys.argv[1] in COMMANDS
+
     parser = argparse.ArgumentParser(
         description="RSSTRP GitHub Client - Browse the Markdown Internet",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  rsstrp example.tar.go                 Visit a site
-  rsstrp example.tar.go/about             Visit a specific page
-  rsstrp rsstrp://example.tar.go/blog   Full URL format
-  rsstrp node add mynet user repo         Add a GitHub node
-  rsstrp node use mynet                 Set default node
-  rsstrp node list                       Show all nodes
-  rsstrp bookmark add example.tar.go     Bookmark a site
-  rsstrp bookmark list                   Show bookmarks
-  rsstrp history                         Show browsing history
+  python rsstrp.py welcome.tar.go            Visit a site
+  python rsstrp.py example.tar.go/about      Visit a specific page
+  python rsstrp.py node add mynet user repo  Add a GitHub node
+  python rsstrp.py node use mynet            Set default node
+  python rsstrp.py node list                Show all nodes
+  python rsstrp.py bookmark add example.tar.go  Bookmark a site
+  python rsstrp.py bookmark list            Show bookmarks
+  python rsstrp.py history                  Show browsing history
         """
     )
 
-    parser.add_argument("url", nargs="?", help="RSSTRP URL to visit")
+    if has_subcommand:
+        parser.add_argument("url", nargs="?", default=None, help=argparse.SUPPRESS)
+    else:
+        parser.add_argument("url", nargs="?", help="RSSTRP URL to visit (e.g. welcome.tar.go)")
+
     parser.add_argument("--node", "-n", help="Override default node")
 
     subparsers = parser.add_subparsers(dest="command")
@@ -237,7 +212,8 @@ Examples:
     node_use.add_argument("name", help="Node name")
 
     node_sub.add_parser("list", help="List nodes")
-    node_sub.add_parser("remove", help="Remove a node").add_argument("name")
+    node_remove = node_sub.add_parser("remove", help="Remove a node")
+    node_remove.add_argument("name", help="Node name")
 
     # Bookmark
     bm_parser = subparsers.add_parser("bookmark", help="Manage bookmarks")
@@ -262,9 +238,8 @@ Examples:
             save_config(config)
             print(f"\033[1;32m✓ Node added: {args.name}\033[0m")
             print(f"  github.com/{args.user}/{args.repo} ({args.branch})")
-            if not config.get("default_node") or config["default_node"] == args.name:
+            if config.get("default_node") == args.name:
                 print(f"  Set as default node")
-
         elif args.node_action == "use":
             if args.name in config["nodes"]:
                 config["default_node"] = args.name
@@ -272,7 +247,6 @@ Examples:
                 print(f"\033[1;32m✓ Default node set to: {args.name}\033[0m")
             else:
                 print(f"\033[1;31m✗ Node not found: {args.name}\033[0m")
-
         elif args.node_action == "list":
             if config["nodes"]:
                 print("\n\033[1;33mNodes\033[0m")
@@ -283,7 +257,6 @@ Examples:
                 print()
             else:
                 print("No nodes configured")
-
         elif args.node_action == "remove":
             if args.name in config["nodes"]:
                 del config["nodes"][args.name]
@@ -328,6 +301,7 @@ Examples:
             print("No history yet")
         return
 
+    # Browsing mode
     if not args.url:
         parser.print_help()
         return
