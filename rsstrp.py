@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-RSSTRP GitHub Client v2 - No argparse, no bugs.
+RSSTRP GitHub Client v3 - Bug fixes for Windows/PowerShell.
 Usage:
   python rsstrp.py welcome.tar.go
   python rsstrp.py example.tar.go/about
@@ -43,22 +43,27 @@ def save_config(config):
 # ── Fetching ────────────────────────────────────────────────────────
 
 def parse_rsstrp(url):
+    """Parse rsstrp://site.tar.go/page into (site_folder, page).
+    The site folder on GitHub INCLUDES .tar.go, e.g. welcome.tar.go"""
     url = url.strip()
     if url.startswith("rsstrp://"):
         url = url[9:]
-    if ".tar.go" in url:
-        parts = url.split("/", 1)
-        site = parts[0].replace(".tar.go", "")
-        page = parts[1] if len(parts) > 1 else "index"
-    else:
-        parts = url.split("/", 1)
-        site = parts[0]
-        page = parts[1] if len(parts) > 1 else "index"
-    return site, page
+
+    # Split by / to get site and page
+    parts = url.split("/", 1)
+    site_part = parts[0]
+    page = parts[1] if len(parts) > 1 else "index"
+
+    # The site folder name on GitHub keeps the .tar.go suffix
+    # e.g. "welcome.tar.go" -> folder "welcome.tar.go"
+    if not site_part.endswith(".tar.go"):
+        site_part += ".tar.go"
+
+    return site_part, page
 
 def fetch(url):
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "RSSTRP-Client/2.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "RSSTRP-Client/3.0"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             return resp.read().decode("utf-8"), resp.status
     except urllib.error.HTTPError as e:
@@ -128,11 +133,11 @@ def render_markdown(md_text):
 # ── Commands ────────────────────────────────────────────────────────
 
 def cmd_node_add(config, args):
-    if len(args) < 4:
+    if len(args) < 3:
         print("Usage: python rsstrp.py node add <name> <github-user> <repo> [branch]")
         return
-    name, user, repo = args[1], args[2], args[3]
-    branch = args[4] if len(args) > 4 else "main"
+    name, user, repo = args[0], args[1], args[2]
+    branch = args[3] if len(args) > 3 else "main"
     config["nodes"][name] = {"user": user, "repo": repo, "branch": branch}
     if not config["default_node"]:
         config["default_node"] = name
@@ -143,10 +148,11 @@ def cmd_node_add(config, args):
         print(f"     Set as default node")
 
 def cmd_node_use(config, args):
-    if len(args) < 2:
+    # FIX: args is already the remaining args after "node use"
+    if len(args) < 1:
         print("Usage: python rsstrp.py node use <name>")
         return
-    name = args[1]
+    name = args[0]  # FIX: was args[1], should be args[0]
     if name in config["nodes"]:
         config["default_node"] = name
         save_config(config)
@@ -218,15 +224,15 @@ def cmd_browse(config, url):
     repo = node_info["repo"]
     branch = node_info.get("branch", "main")
     raw_url = RAW_URL.format(user=user, repo=repo, branch=branch, site=site, page=page)
-    print(f"Fetching rsstrp://{site}.tar.go/{page} ...")
+    print(f"Fetching rsstrp://{site}/{page} ...")
     content, status = fetch(raw_url)
     if status == 200 and content:
-        entry = f"rsstrp://{site}.tar.go/{page}"
+        entry = f"rsstrp://{site}/{page}"
         if entry not in config["history"]:
             config["history"].insert(0, entry)
             config["history"] = config["history"][:50]
             save_config(config)
-        print(f"\n[OK] rsstrp://{site}.tar.go/{page}")
+        print(f"\n[OK] rsstrp://{site}/{page}")
         print(f"     via github.com/{user}/{repo} ({branch})\n")
         print(render_markdown(content))
         print()
@@ -241,24 +247,18 @@ def cmd_browse(config, url):
             print(content)
 
 def show_help():
-    print("""
-RSSTRP GitHub Client v2
+    print(r"""
+RSSTRP GitHub Client v3
 
 Usage:
-  python rsstrp.py <site>.tar.go              Visit a site
-  python rsstrp.py <site>.tar.go/<page>       Visit a specific page
-  python rsstrp.py node add <name> <user> <repo> [branch]
-  python rsstrp.py node use <name>
-  python rsstrp.py node list
-  python rsstrp.py bookmark add <site.tar.go>
-  python rsstrp.py bookmark list
-  python rsstrp.py history
-
-Examples:
-  python rsstrp.py welcome.tar.go
-  python rsstrp.py example.tar.go/about
-  python rsstrp.py node add mynet myuser my-repo
-  python rsstrp.py node use mynet
+  python rsstrp.py welcome.tar.go              Visit a site
+  python rsstrp.py example.tar.go/about      Visit a specific page
+  python rsstrp.py node add mynet user repo    Add a GitHub node
+  python rsstrp.py node use mynet              Set default node
+  python rsstrp.py node list                   Show all nodes
+  python rsstrp.py bookmark add example.tar.go Bookmark a site
+  python rsstrp.py bookmark list               Show bookmarks
+  python rsstrp.py history                     Show browsing history
 """)
 
 # ── Main ────────────────────────────────────────────────────────────
@@ -274,12 +274,13 @@ def main():
     # Detect subcommands
     if args[0] == "node" and len(args) >= 2:
         sub = args[1]
+        remainder = args[2:]
         if sub == "add":
-            cmd_node_add(config, args[1:])
+            cmd_node_add(config, remainder)
         elif sub == "use":
-            cmd_node_use(config, args[2:])
+            cmd_node_use(config, remainder)
         elif sub == "list":
-            cmd_node_list(config, args[2:])
+            cmd_node_list(config, remainder)
         else:
             print(f"Unknown node command: {sub}")
     elif args[0] == "bookmark":
