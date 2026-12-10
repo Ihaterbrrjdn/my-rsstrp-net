@@ -1,28 +1,28 @@
 #!/usr/bin/env python3
 """
-RSSTRP Browser - Minimal GUI for the Markdown Internet
-Usage: python rsstrp.py
-       (opens the browser window)
+RSSTRP Browser - Full Web & Markdown Browser for the GitHub Internet
+Usage: python rsstrp-v4.py
+       (opens a single unified browser window)
 
-Maps rsstrp://<site>.tar.go/<page> to raw GitHub content.
-No server needed. GitHub is the host.
+Maps rsstrp://<site>.tar.go/<file> to raw GitHub content.
+Supports full HTML5, CSS3, JavaScript, online CDNs, and Markdown.
 """
 
 import os
-import sys
 import json
-import re
-import shutil
-import tempfile
+import html
+import threading
 import urllib.request
-import tkinter as tk
-from tkinter import ttk, messagebox
+import urllib.parse
+import webbrowser
+import markdown
+import webview
 
 # ── Config ─────────────────────────────────────────────────────────
 
 CONFIG_DIR = os.path.expanduser("~/.rsstrp")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
-RAW_URL = "https://raw.githubusercontent.com/{user}/{repo}/{branch}/sites/{site}/{page}.md"
+RAW_BASE = "https://raw.githubusercontent.com/{user}/{repo}/{branch}/sites/{site}/"
 
 os.makedirs(CONFIG_DIR, exist_ok=True)
 
@@ -31,14 +31,14 @@ def load_config():
         default = {"default_node": None, "nodes": {}, "bookmarks": [], "history": []}
         save_config(default)
         return default
-    with open(CONFIG_FILE, "r") as f:
+    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
         return json.load(f)
 
 def save_config(config):
-    with open(CONFIG_FILE, "w") as f:
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
 
-# ── Fetching ────────────────────────────────────────────────────────
+# ── Fetching & Routing ──────────────────────────────────────────────
 
 def parse_rsstrp(url):
     url = url.strip()
@@ -46,16 +46,16 @@ def parse_rsstrp(url):
         url = url[9:]
     parts = url.split("/", 1)
     site_part = parts[0]
-    page = parts[1] if len(parts) > 1 else "index"
+    page = parts[1].strip("/") if len(parts) > 1 and parts[1].strip("/") else ""
     if not site_part.endswith(".tar.go"):
         site_part += ".tar.go"
     return site_part, page
 
-def fetch(url):
+def fetch_raw(url):
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "RSSTRP-Browser/1.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "RSSTRP-Browser/3.0"})
         with urllib.request.urlopen(req, timeout=15) as resp:
-            return resp.read().decode("utf-8"), resp.status
+            return resp.read().decode("utf-8", errors="replace"), resp.status
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None, 404
@@ -63,486 +63,667 @@ def fetch(url):
     except Exception as e:
         return f"Error: {e}", 0
 
-# ── Browser Window ────────────────────────────────────────────────
+def resolve_github_page(base_url, page):
+    """
+    Fetches exact filenames without blindly appending .md.
+    - Root site (no page): tries index.html, then index.md.
+    - Explicit filename with extension (e.g. page.html, readme.md, script.js): fetches exact file.
+    - Extensionless path: tries exact filename first, then .html, then .md.
+    """
+    if not page:
+        candidates = ["index.html", "index.md"]
+    elif "." in os.path.basename(page):
+        candidates = [page]
+    else:
+        candidates = [page, f"{page}.html", f"{page}.md"]
 
-class RSSTRPBrowser:
-    def __init__(self, root):
-        self.root = root
-        self.root.title("RSSTRP Browser")
-        self.root.geometry("900x700")
-        self.root.configure(bg="#0d1117")
+    last_status = 404
+    last_err = None
 
+    for candidate in candidates:
+        target_url = base_url + candidate
+        content, status = fetch_raw(target_url)
+        if status == 200 and content is not None:
+            return content, 200, candidate, target_url
+        last_status = status
+        last_err = content
+
+    return last_err, last_status, candidates[0], base_url + candidates[0]
+
+# ── Markdown & HTML Styling ─────────────────────────────────────────
+
+GITHUB_DARK_CSS = """
+<style>
+    body {
+        background-color: #0d1117;
+        color: #c9d1d9;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+        font-size: 15px;
+        line-height: 1.6;
+        padding: 28px 40px;
+        margin: 0 auto;
+        max-width: 960px;
+    }
+    h1, h2, h3, h4 {
+        margin-top: 24px;
+        margin-bottom: 12px;
+        font-weight: 600;
+        line-height: 1.25;
+    }
+    h1 { font-size: 2em; color: #58a6ff; border-bottom: 1px solid #30363d; padding-bottom: 8px; }
+    h2 { font-size: 1.5em; color: #7ee787; border-bottom: 1px solid #21262d; padding-bottom: 6px; }
+    h3 { font-size: 1.25em; color: #d2a8ff; }
+    h4 { font-size: 1em; color: #79c0ff; }
+    a { color: #58a6ff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+        font-family: Consolas, "Liberation Mono", Menlo, monospace;
+        background-color: #161b22;
+        color: #79c0ff;
+        padding: 2px 6px;
+        border-radius: 4px;
+        font-size: 0.9em;
+    }
+    pre {
+        background-color: #161b22;
+        border: 1px solid #30363d;
+        border-radius: 6px;
+        padding: 14px;
+        overflow-x: auto;
+    }
+    pre code {
+        background-color: transparent;
+        padding: 0;
+        color: #c9d1d9;
+    }
+    blockquote {
+        margin: 12px 0;
+        padding: 4px 16px;
+        color: #8b949e;
+        border-left: 4px solid #30363d;
+        background-color: #161b22;
+    }
+    ul, ol { padding-left: 24px; }
+    li { margin: 4px 0; }
+    hr { border: 0; border-top: 1px solid #30363d; margin: 20px 0; }
+    table {
+        border-collapse: collapse;
+        width: 100%;
+        margin: 16px 0;
+    }
+    th, td {
+        border: 1px solid #30363d;
+        padding: 8px 12px;
+        text-align: left;
+    }
+    th { background-color: #161b22; color: #f0f6fc; }
+    tr:nth-child(even) { background-color: #161b22; }
+    img { max-width: 100%; border-radius: 6px; }
+    .error-box {
+        border: 1px solid #f85149;
+        background-color: #161b22;
+        padding: 24px;
+        border-radius: 8px;
+        color: #f85149;
+        margin-top: 20px;
+    }
+    .error-box h2 {
+        color: #f85149;
+        border-bottom: 1px solid #30363d;
+        margin-top: 0;
+    }
+</style>
+"""
+
+# Injected into rendered pages so relative & rsstrp:// links navigate inside the browser
+LINK_INTERCEPTOR_JS = """
+<script>
+document.addEventListener('click', function(e) {
+    const anchor = e.target.closest('a');
+    if (!anchor) return;
+    const href = anchor.getAttribute('href');
+    if (!href || href.startsWith('#') || href.startsWith('javascript:')) return;
+
+    e.preventDefault();
+    if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'rsstrp-link', href: href }, '*');
+    }
+}, true);
+</script>
+"""
+
+# ── Unified Browser Shell UI (HTML/CSS/JS) ──────────────────────────
+
+SHELL_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RSSTRP Browser</title>
+<style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body, html {
+        height: 100%;
+        width: 100%;
+        background: #0d1117;
+        color: #c9d1d9;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+    }
+    #toolbar {
+        height: 46px;
+        background: #161b22;
+        border-bottom: 1px solid #30363d;
+        display: flex;
+        align-items: center;
+        padding: 0 10px;
+        gap: 6px;
+        flex-shrink: 0;
+    }
+    .btn {
+        background: #21262d;
+        color: #c9d1d9;
+        border: 1px solid #30363d;
+        border-radius: 6px;
+        height: 32px;
+        padding: 0 11px;
+        font-size: 13px;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+    }
+    .btn:hover { background: #30363d; }
+    .btn-go {
+        background: #238636;
+        border-color: #2ea043;
+        color: #ffffff;
+        font-weight: 600;
+        padding: 0 16px;
+    }
+    .btn-go:hover { background: #2ea043; }
+    #addr {
+        flex: 1;
+        height: 32px;
+        background: #0d1117;
+        color: #c9d1d9;
+        border: 1px solid #30363d;
+        border-radius: 6px;
+        padding: 0 12px;
+        font-family: Consolas, "Liberation Mono", Menlo, monospace;
+        font-size: 13px;
+        outline: none;
+    }
+    #addr:focus { border-color: #58a6ff; }
+    #viewport {
+        flex: 1;
+        width: 100%;
+        border: none;
+        background: #0d1117;
+    }
+    #statusbar {
+        height: 24px;
+        background: #010409;
+        border-top: 1px solid #21262d;
+        color: #8b949e;
+        font-family: Consolas, monospace;
+        font-size: 11px;
+        display: flex;
+        align-items: center;
+        padding: 0 12px;
+        flex-shrink: 0;
+    }
+    /* Dropdown Menu */
+    #menu-dropdown {
+        position: absolute;
+        top: 44px;
+        right: 10px;
+        background: #161b22;
+        border: 1px solid #30363d;
+        border-radius: 8px;
+        width: 200px;
+        box-shadow: 0 8px 24px rgba(0,0,0,0.6);
+        display: none;
+        flex-direction: column;
+        padding: 6px 0;
+        z-index: 1000;
+    }
+    #menu-dropdown.open { display: flex; }
+    .menu-item {
+        padding: 8px 14px;
+        font-size: 13px;
+        cursor: pointer;
+        color: #c9d1d9;
+    }
+    .menu-item:hover { background: #238636; color: #fff; }
+    .menu-sep { height: 1px; background: #30363d; margin: 4px 0; }
+
+    /* Modal Overlay */
+    #modal-overlay {
+        position: fixed;
+        inset: 0;
+        background: rgba(1, 4, 9, 0.75);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        z-index: 2000;
+    }
+    #modal-overlay.open { display: flex; }
+    #modal-box {
+        background: #161b22;
+        border: 1px solid #30363d;
+        border-radius: 10px;
+        width: 420px;
+        max-width: 92vw;
+        padding: 20px;
+        box-shadow: 0 12px 32px rgba(0,0,0,0.7);
+    }
+    #modal-title { font-size: 16px; font-weight: 600; margin-bottom: 14px; color: #f0f6fc; }
+    .field { margin-bottom: 12px; }
+    .field label { display: block; font-size: 12px; color: #8b949e; margin-bottom: 4px; }
+    .field input {
+        width: 100%;
+        height: 32px;
+        background: #0d1117;
+        border: 1px solid #30363d;
+        border-radius: 6px;
+        color: #c9d1d9;
+        padding: 0 10px;
+        font-family: Consolas, monospace;
+        font-size: 13px;
+    }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+    .list-item {
+        padding: 8px 10px;
+        border-bottom: 1px solid #21262d;
+        font-family: Consolas, monospace;
+        font-size: 12px;
+        cursor: pointer;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+    }
+    .list-item:hover { background: #21262d; }
+    .list-scroll { max-height: 260px; overflow-y: auto; border: 1px solid #30363d; border-radius: 6px; }
+</style>
+</head>
+<body>
+    <div id="toolbar">
+        <button class="btn" onclick="pywebview.api.go_back()" title="Back">◀</button>
+        <button class="btn" onclick="pywebview.api.go_home()" title="Home">🏠</button>
+        <input id="addr" type="text" placeholder="rsstrp://welcome.tar.go" onkeydown="if(event.key==='Enter') go()">
+        <button class="btn btn-go" onclick="go()">Go</button>
+        <button class="btn" onclick="pywebview.api.bookmark_current()" title="Bookmark this page">★</button>
+        <button class="btn" onclick="toggleMenu(event)" title="Menu">☰</button>
+    </div>
+
+    <div id="menu-dropdown">
+        <div class="menu-item" onclick="openAddNodeModal()">➕ Add GitHub Node</div>
+        <div class="menu-item" onclick="openNodesModal()">📁 Manage Nodes</div>
+        <div class="menu-item" onclick="openBookmarksModal()">🔖 Bookmarks</div>
+        <div class="menu-item" onclick="openHistoryModal()">🕐 History</div>
+        <div class="menu-sep"></div>
+        <div class="menu-item" onclick="openAboutModal()">ℹ️ About RSSTRP</div>
+    </div>
+
+    <iframe id="viewport" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"></iframe>
+
+    <div id="statusbar">Ready</div>
+
+    <div id="modal-overlay" onclick="if(event.target===this) closeModal()">
+        <div id="modal-box">
+            <div id="modal-title">Modal</div>
+            <div id="modal-body"></div>
+        </div>
+    </div>
+
+<script>
+    function go() {
+        const val = document.getElementById('addr').value.trim();
+        if (val) pywebview.api.navigate(val);
+    }
+
+    function setAddress(url) {
+        document.getElementById('addr').value = url;
+    }
+
+    function setStatus(msg) {
+        document.getElementById('statusbar').textContent = msg;
+    }
+
+    function loadPageHtml(htmlContent) {
+        const frame = document.getElementById('viewport');
+        frame.srcdoc = htmlContent;
+    }
+
+    function toggleMenu(e) {
+        e.stopPropagation();
+        document.getElementById('menu-dropdown').classList.toggle('open');
+    }
+
+    document.addEventListener('click', () => {
+        document.getElementById('menu-dropdown').classList.remove('open');
+    });
+
+    window.addEventListener('message', (event) => {
+        if (event.data && event.data.type === 'rsstrp-link') {
+            pywebview.api.handle_link(event.data.href);
+        }
+    });
+
+    function openModal(title, bodyHtml) {
+        document.getElementById('modal-title').textContent = title;
+        document.getElementById('modal-body').innerHTML = bodyHtml;
+        document.getElementById('modal-overlay').classList.add('open');
+    }
+
+    function closeModal() {
+        document.getElementById('modal-overlay').classList.remove('open');
+    }
+
+    function openAddNodeModal() {
+        openModal('Add GitHub Node', `
+            <div class="field"><label>Node Name</label><input id="n-name" value="mynet"></div>
+            <div class="field"><label>GitHub Username</label><input id="n-user" placeholder="octocat"></div>
+            <div class="field"><label>Repository Name</label><input id="n-repo" placeholder="rsstrp-sites"></div>
+            <div class="field"><label>Branch</label><input id="n-branch" value="main"></div>
+            <div class="modal-actions">
+                <button class="btn" onclick="closeModal()">Cancel</button>
+                <button class="btn btn-go" onclick="submitNode()">Save & Connect</button>
+            </div>
+        `);
+    }
+
+    function submitNode() {
+        const name = document.getElementById('n-name').value.trim();
+        const user = document.getElementById('n-user').value.trim();
+        const repo = document.getElementById('n-repo').value.trim();
+        const branch = document.getElementById('n-branch').value.trim() || 'main';
+        if (name && user && repo) {
+            closeModal();
+            pywebview.api.add_node(name, user, repo, branch);
+        }
+    }
+
+    async function openNodesModal() {
+        const data = await pywebview.api.get_state();
+        const nodes = data.nodes || {};
+        const defNode = data.default_node;
+        const keys = Object.keys(nodes);
+        if (!keys.length) {
+            openModal('Nodes', '<p style="color:#8b949e;font-size:13px;">No nodes configured yet.</p><div class="modal-actions"><button class="btn btn-go" onclick="openAddNodeModal()">Add Node</button></div>');
+            return;
+        }
+        let rows = keys.map(k => {
+            const info = nodes[k];
+            const active = k === defNode ? ' <span style="color:#7ee787;">(active)</span>' : '';
+            return `<div class="list-item" onclick="pywebview.api.set_default_node('${k}'); closeModal();">
+                <div><strong>${k}</strong>${active}<br><span style="color:#8b949e;">github.com/${info.user}/${info.repo} (${info.branch || 'main'})</span></div>
+            </div>`;
+        }).join('');
+        openModal('Select Active Node', `<div class="list-scroll">${rows}</div><div class="modal-actions"><button class="btn" onclick="closeModal()">Close</button></div>`);
+    }
+
+    async function openBookmarksModal() {
+        const data = await pywebview.api.get_state();
+        const bms = data.bookmarks || [];
+        if (!bms.length) {
+            openModal('Bookmarks', '<p style="color:#8b949e;font-size:13px;">No bookmarks saved yet. Click ★ in the toolbar to bookmark a page.</p><div class="modal-actions"><button class="btn" onclick="closeModal()">Close</button></div>');
+            return;
+        }
+        let rows = bms.map(b => `<div class="list-item" onclick="pywebview.api.navigate('${b}'); closeModal();">${b}</div>`).join('');
+        openModal('Bookmarks', `<div class="list-scroll">${rows}</div><div class="modal-actions"><button class="btn" onclick="closeModal()">Close</button></div>`);
+    }
+
+    async function openHistoryModal() {
+        const data = await pywebview.api.get_state();
+        const hist = (data.history || []).slice(0, 25);
+        if (!hist.length) {
+            openModal('History', '<p style="color:#8b949e;font-size:13px;">No history yet.</p><div class="modal-actions"><button class="btn" onclick="closeModal()">Close</button></div>');
+            return;
+        }
+        let rows = hist.map(h => `<div class="list-item" onclick="pywebview.api.navigate('${h}'); closeModal();">${h}</div>`).join('');
+        openModal('History', `<div class="list-scroll">${rows}</div><div class="modal-actions"><button class="btn" onclick="closeModal()">Close</button></div>`);
+    }
+
+    function openAboutModal() {
+        openModal('About RSSTRP Browser v3.0', `
+            <p style="font-size:13px;line-height:1.6;color:#c9d1d9;">
+                <strong>Remote Secure Send Transfer Receive Protocol</strong><br><br>
+                Full HTML5, CSS3, JavaScript, CDN & Markdown browser powered by GitHub repositories.<br><br>
+                Address format:<br>
+                <code style="background:#0d1117;padding:3px 6px;border-radius:4px;">rsstrp://&lt;site&gt;.tar.go/&lt;file&gt;</code>
+            </p>
+            <div class="modal-actions"><button class="btn btn-go" onclick="closeModal()">OK</button></div>
+        `);
+    }
+
+    window.addEventListener('pywebviewready', () => {
+        pywebview.api.on_ready();
+    });
+</script>
+</body>
+</html>
+"""
+
+# ── Python Backend API ──────────────────────────────────────────────
+
+class RSSTRPApi:
+    def __init__(self):
+        self.window = None
         self.config = load_config()
         self.current_site = ""
         self.current_page = ""
         self.back_stack = []
 
-        # Temp directory for any file operations
-        self.temp_dir = tempfile.mkdtemp(prefix="rsstrp_")
-        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+    def attach(self, window):
+        self.window = window
 
-        self.build_ui()
+    def js_call(self, code):
+        if self.window:
+            self.window.evaluate_js(code)
 
-        # If no node, prompt setup
+    def set_status(self, text):
+        self.js_call(f"setStatus({json.dumps(text)})")
+
+    def set_address(self, url):
+        self.js_call(f"setAddress({json.dumps(url)})")
+
+    def render_html_to_viewport(self, full_html):
+        self.js_call(f"loadPageHtml({json.dumps(full_html)})")
+
+    def on_ready(self):
         if not self.config.get("default_node"):
-            self.root.after(300, self.prompt_setup)
+            self.js_call("openAddNodeModal()")
+            self.render_error("No GitHub node configured yet. Add a node to start browsing.")
         else:
-            self.root.after(300, lambda: self.navigate("welcome.tar.go"))
+            self.navigate("welcome.tar.go")
 
-    def build_ui(self):
-        # ── Top Bar ──
-        top = tk.Frame(self.root, bg="#161b22", height=44)
-        top.pack(fill="x", padx=0, pady=0)
-        top.pack_propagate(False)
+    def get_state(self):
+        return self.config
 
-        # Back button
-        self.back_btn = tk.Button(top, text="◀", command=self.go_back,
-                                   bg="#21262d", fg="#c9d1d9", activebackground="#30363d",
-                                   font=("Segoe UI", 11), bd=0, padx=12, cursor="hand2")
-        self.back_btn.pack(side="left", padx=(8, 2), pady=6)
+    def add_node(self, name, user, repo, branch="main"):
+        self.config["nodes"][name] = {"user": user, "repo": repo, "branch": branch}
+        self.config["default_node"] = name
+        save_config(self.config)
+        self.set_status(f"Node added: {name}")
+        self.navigate("welcome.tar.go")
 
-        # Home button
-        tk.Button(top, text="🏠", command=self.go_home,
-                  bg="#21262d", fg="#c9d1d9", activebackground="#30363d",
-                  font=("Segoe UI", 11), bd=0, padx=10, cursor="hand2").pack(side="left", padx=2, pady=6)
+    def set_default_node(self, name):
+        if name in self.config.get("nodes", {}):
+            self.config["default_node"] = name
+            save_config(self.config)
+            self.set_status(f"Switched to node: {name}")
+            self.navigate("welcome.tar.go")
 
-        # Address bar
-        self.addr_var = tk.StringVar()
-        self.addr = tk.Entry(top, textvariable=self.addr_var,
-                             bg="#0d1117", fg="#c9d1d9", insertbackground="#58a6ff",
-                             font=("Consolas", 11), bd=1, relief="flat",
-                             highlightthickness=1, highlightcolor="#58a6ff",
-                             highlightbackground="#30363d")
-        self.addr.pack(side="left", fill="x", expand=True, padx=6, pady=6, ipady=4)
-        self.addr.bind("<Return>", lambda e: self.navigate())
-
-        # Go button
-        tk.Button(top, text="Go", command=self.navigate,
-                  bg="#238636", fg="white", activebackground="#2ea043",
-                  font=("Segoe UI", 10, "bold"), bd=0, padx=16, pady=2,
-                  cursor="hand2").pack(side="left", padx=(0, 4), pady=6)
-
-        # Menu button
-        tk.Button(top, text="☰", command=self.show_menu,
-                  bg="#21262d", fg="#c9d1d9", activebackground="#30363d",
-                  font=("Segoe UI", 11), bd=0, padx=12, cursor="hand2").pack(side="left", padx=(2, 8), pady=6)
-
-        # ── Status Bar ──
-        self.status = tk.Label(self.root, text="Ready", anchor="w",
-                               bg="#010409", fg="#8b949e", font=("Consolas", 9))
-        self.status.pack(fill="x", side="bottom")
-
-        # ── Content Area ──
-        self.text = tk.Text(self.root, wrap="word", state="disabled",
-                            bg="#0d1117", fg="#c9d1d9",
-                            font=("Segoe UI", 12),
-                            padx=24, pady=20,
-                            bd=0, highlightthickness=0)
-        self.text.pack(fill="both", expand=True)
-
-        # Scrollbar
-        sb = ttk.Scrollbar(self.text, command=self.text.yview)
-        self.text.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-
-        # ── Text Tags ──
-        self.text.tag_configure("h1", font=("Segoe UI", 22, "bold"),
-                                foreground="#58a6ff", spacing3=6)
-        self.text.tag_configure("h2", font=("Segoe UI", 16, "bold"),
-                                foreground="#7ee787", spacing3=4)
-        self.text.tag_configure("h3", font=("Segoe UI", 13, "bold"),
-                                foreground="#d2a8ff", spacing3=2)
-        self.text.tag_configure("h4", font=("Segoe UI", 12, "bold"),
-                                foreground="#79c0ff")
-        self.text.tag_configure("code", font=("Consolas", 10),
-                                foreground="#79c0ff", spacing1=2, spacing3=2)
-        self.text.tag_configure("quote", font=("Segoe UI", 11, "italic"),
-                                foreground="#8b949e")
-        self.text.tag_configure("list", font=("Segoe UI", 11),
-                                foreground="#c9d1d9", spacing1=2)
-        self.text.tag_configure("rule", font=("Consolas", 9),
-                                foreground="#30363d")
-        self.text.tag_configure("link", font=("Segoe UI", 11, "underline"),
-                                foreground="#58a6ff")
-        self.text.tag_configure("bold", font=("Segoe UI", 11, "bold"))
-        self.text.tag_configure("italic", font=("Segoe UI", 11, "italic"))
-        self.text.tag_configure("error", font=("Segoe UI", 12),
-                                foreground="#f85149")
-
-        # Cursor change on link hover
-        self.text.bind("<Motion>", self.on_motion)
-
-    def prompt_setup(self):
-        result = messagebox.askyesno("Welcome to RSSTRP",
-                                     "No GitHub node configured yet.\n\n"
-                                     "A node is a GitHub repo that hosts your RSSTRP network.\n\n"
-                                     "Add one now?")
-        if result:
-            self.open_node_dialog()
+    def bookmark_current(self):
+        if not self.current_site:
+            return
+        url = f"rsstrp://{self.current_site}/{self.current_page}".rstrip("/")
+        bms = self.config.setdefault("bookmarks", [])
+        if url not in bms:
+            bms.insert(0, url)
+            save_config(self.config)
+            self.set_status(f"Bookmarked {url}")
         else:
-            self.render_error("No node configured.\n\n"
-                              "Click the menu (☰) > Add Node to set one up.")
+            self.set_status(f"Already bookmarked: {url}")
 
-    def open_node_dialog(self):
-        win = tk.Toplevel(self.root)
-        win.title("Add Node")
-        win.geometry("380x240")
-        win.configure(bg="#161b22")
-        win.transient(self.root)
-        win.grab_set()
-        win.resizable(False, False)
+    def go_back(self):
+        if self.back_stack:
+            prev = self.back_stack.pop()
+            self.navigate(prev, record_history=False)
 
-        tk.Label(win, text="Node name (anything you want):", bg="#161b22", fg="#c9d1d9",
-                 font=("Segoe UI", 10)).pack(anchor="w", padx=18, pady=(18, 0))
-        name_var = tk.StringVar(value="mynet")
-        tk.Entry(win, textvariable=name_var, font=("Consolas", 10),
-                 bg="#0d1117", fg="#c9d1d9", insertbackground="white",
-                 bd=1, relief="flat", highlightthickness=1,
-                 highlightcolor="#58a6ff", highlightbackground="#30363d").pack(fill="x", padx=18, pady=4)
+    def go_home(self):
+        self.navigate("welcome.tar.go")
 
-        tk.Label(win, text="GitHub username:", bg="#161b22", fg="#c9d1d9",
-                 font=("Segoe UI", 10)).pack(anchor="w", padx=18, pady=(10, 0))
-        user_var = tk.StringVar()
-        tk.Entry(win, textvariable=user_var, font=("Consolas", 10),
-                 bg="#0d1117", fg="#c9d1d9", insertbackground="white",
-                 bd=1, relief="flat", highlightthickness=1,
-                 highlightcolor="#58a6ff", highlightbackground="#30363d").pack(fill="x", padx=18, pady=4)
-
-        tk.Label(win, text="Repo name:", bg="#161b22", fg="#c9d1d9",
-                 font=("Segoe UI", 10)).pack(anchor="w", padx=18, pady=(10, 0))
-        repo_var = tk.StringVar()
-        tk.Entry(win, textvariable=repo_var, font=("Consolas", 10),
-                 bg="#0d1117", fg="#c9d1d9", insertbackground="white",
-                 bd=1, relief="flat", highlightthickness=1,
-                 highlightcolor="#58a6ff", highlightbackground="#30363d").pack(fill="x", padx=18, pady=4)
-
-        def do_add():
-            name = name_var.get().strip()
-            user = user_var.get().strip()
-            repo = repo_var.get().strip()
-            if name and user and repo:
-                self.config["nodes"][name] = {"user": user, "repo": repo, "branch": "main"}
-                self.config["default_node"] = name
-                save_config(self.config)
-                self.set_status(f"Node added: {name}")
-                win.destroy()
-                self.navigate("welcome.tar.go")
-
-        tk.Button(win, text="Add Node", command=do_add,
-                  bg="#238636", fg="white", activebackground="#2ea043",
-                  font=("Segoe UI", 10, "bold"), bd=0, padx=24, pady=5,
-                  cursor="hand2").pack(pady=16)
-
-    def set_status(self, msg):
-        self.status.config(text=msg)
-        self.root.update_idletasks()
-
-    def navigate(self, url=None):
-        if url is None:
-            url = self.addr_var.get().strip()
+    def navigate(self, url, record_history=True):
+        url = (url or "").strip()
         if not url:
             return
 
-        # Save current for back button
-        if self.current_site:
-            current_full = f"rsstrp://{self.current_site}/{self.current_page}"
-            self.back_stack.append(current_full)
-
         site, page = parse_rsstrp(url)
-        self.current_site = site
-        self.current_page = page
 
-        display_url = f"rsstrp://{site}/{page}"
-        self.addr_var.set(display_url)
+        if record_history and self.current_site:
+            curr_full = f"rsstrp://{self.current_site}/{self.current_page}".rstrip("/")
+            next_full = f"rsstrp://{site}/{page}".rstrip("/")
+            if curr_full != next_full:
+                self.back_stack.append(curr_full)
 
         node = self.config.get("default_node")
-        if not node:
-            self.prompt_setup()
+        if not node or node not in self.config.get("nodes", {}):
+            self.js_call("openAddNodeModal()")
             return
 
-        node_info = self.config["nodes"].get(node)
-        if not node_info:
-            self.render_error(f"Node '{node}' not found.\n\n"
-                              "Click the menu (☰) > Nodes to check your setup.")
-            return
-
+        node_info = self.config["nodes"][node]
         user = node_info["user"]
         repo = node_info["repo"]
         branch = node_info.get("branch", "main")
-        raw_url = RAW_URL.format(user=user, repo=repo, branch=branch, site=site, page=page)
+        base_url = RAW_BASE.format(user=user, repo=repo, branch=branch, site=site)
 
-        self.set_status(f"Fetching {display_url} ...")
-        self.root.update()
+        req_display = f"rsstrp://{site}/{page}" if page else f"rsstrp://{site}"
+        self.set_address(req_display)
+        self.set_status(f"Fetching {req_display} ...")
 
-        content, status = fetch(raw_url)
+        def worker():
+            content, status, resolved_file, raw_url = resolve_github_page(base_url, page)
+            self._finish_navigation(content, status, site, resolved_file, raw_url, user, repo, branch)
 
-        if status == 200 and content:
-            entry = f"rsstrp://{site}/{page}"
-            if entry not in self.config["history"]:
-                self.config["history"].insert(0, entry)
-                self.config["history"] = self.config["history"][:50]
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_navigation(self, content, status, site, resolved_file, raw_url, user, repo, branch):
+        self.current_site = site
+        self.current_page = resolved_file
+        display_url = f"rsstrp://{site}/{resolved_file}"
+        self.set_address(display_url)
+
+        if status == 200 and content is not None:
+            hist = self.config.setdefault("history", [])
+            if display_url not in hist:
+                hist.insert(0, display_url)
+                self.config["history"] = hist[:50]
                 save_config(self.config)
-            self.render(content)
+
+            self.render_page(content, resolved_file, user, repo, branch, site)
             self.set_status(f"Loaded {display_url}  |  github.com/{user}/{repo} ({branch})")
         elif status == 404:
             self.render_error(
-                f"404: Page not found\n\n"
-                f"{display_url}\n\n"
-                f"{raw_url}\n\n"
-                f"Make sure:\n"
-                f"  1. The repo exists on GitHub\n"
-                f"  2. The sites/ folder was uploaded\n"
-                f"  3. The file {site}/{page}.md exists in the repo\n\n"
-                f"If you just created the repo, make sure you uploaded all the files from the zip."
+                f"404: File not found\n\n"
+                f"Requested: {display_url}\n"
+                f"GitHub URL: {raw_url}\n\n"
+                f"Make sure the file exists inside sites/{site}/ in your repository."
             )
             self.set_status("404 Not Found")
         else:
             self.render_error(f"Failed to load\n\n{content or 'Unknown error'}")
             self.set_status("Error loading page")
 
-    def render(self, md_text):
-        self.text.config(state="normal")
-        self.text.delete("1.0", "end")
+    def render_page(self, content, filename, user, repo, branch, site):
+        base_url = RAW_BASE.format(user=user, repo=repo, branch=branch, site=site)
+        lower_name = filename.lower()
+        stripped = content.lstrip().lower()
 
-        lines = md_text.split("\n")
-        in_code = False
+        is_html = (
+            lower_name.endswith((".html", ".htm"))
+            or stripped.startswith("<!doctype")
+            or stripped.startswith("<html")
+            or "<script" in stripped
+            or "<style" in stripped
+        )
 
-        for line in lines:
-            stripped = line.strip()
-
-            # Code block toggle
-            if stripped.startswith("```"):
-                if in_code:
-                    in_code = False
-                    self.text.insert("end", "\n", "normal")
-                else:
-                    in_code = True
-                    self.text.insert("end", f"{'─' * 50}\n", "rule")
-                continue
-
-            if in_code:
-                self.text.insert("end", f"  {line}\n", "code")
-                continue
-
-            # Horizontal rule
-            if stripped in ("---", "***", "___"):
-                self.text.insert("end", f"{'─' * 60}\n", "rule")
-            # Headers
-            elif stripped.startswith("# "):
-                self.text.insert("end", "\n", "normal")
-                self.text.insert("end", f"{stripped[2:]}\n", "h1")
-                self.text.insert("end", f"{'━' * 60}\n", "rule")
-            elif stripped.startswith("## "):
-                self.text.insert("end", "\n", "normal")
-                self.text.insert("end", f"{stripped[3:]}\n", "h2")
-            elif stripped.startswith("### "):
-                self.text.insert("end", f"  {stripped[4:]}\n", "h3")
-            elif stripped.startswith("#### "):
-                self.text.insert("end", f"    {stripped[5:]}\n", "h4")
-            # Blockquote
-            elif stripped.startswith("> "):
-                self.text.insert("end", f"  │ {stripped[2:]}\n", "quote")
-            # Lists
-            elif stripped.startswith("- ") or stripped.startswith("* "):
-                self.text.insert("end", f"    • {stripped[2:]}\n", "list")
-            elif re.match(r'^\d+\.\s', stripped):
-                num = re.match(r'^(\d+)\.', stripped).group(1)
-                text = stripped[len(num)+2:]
-                self.text.insert("end", f"    {num}. {text}\n", "list")
-            # Empty
-            elif not stripped:
-                self.text.insert("end", "\n", "normal")
-            # Normal paragraph with inline formatting
+        if is_html:
+            # Inject <base href="..."> so relative CSS, JS, images, and online CDNs load cleanly
+            if "<head>" in content.lower():
+                idx = content.lower().find("<head>") + 6
+                final_html = content[:idx] + f'\n<base href="{base_url}">\n' + content[idx:]
             else:
-                self.insert_rich_text("  " + stripped + "\n")
+                final_html = (
+                    f'<!DOCTYPE html><html><head><meta charset="utf-8">'
+                    f'<base href="{base_url}"></head><body>{content}</body></html>'
+                )
+            final_html += LINK_INTERCEPTOR_JS
+        else:
+            html_body = markdown.markdown(
+                content,
+                extensions=["fenced_code", "tables", "nl2br", "sane_lists"]
+            )
+            final_html = f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <base href="{base_url}">
+    {GITHUB_DARK_CSS}
+</head>
+<body>
+    {html_body}
+    {LINK_INTERCEPTOR_JS}
+</body>
+</html>"""
 
-        self.text.config(state="disabled")
-
-    def insert_rich_text(self, text):
-        """Insert text with inline bold, italic, code, and links."""
-        remaining = text
-        link_pattern = re.compile(r'\[([^\]]+)\]\(([^\)]+)\)')
-        bold_pattern = re.compile(r'\*\*(.+?)\*\*')
-        italic_pattern = re.compile(r'(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)')
-        code_pattern = re.compile(r'`([^`]+)`')
-
-        while remaining:
-            patterns = []
-
-            m_link = link_pattern.search(remaining)
-            if m_link:
-                patterns.append((m_link.start(), m_link.end(), "link", m_link))
-            m_bold = bold_pattern.search(remaining)
-            if m_bold:
-                patterns.append((m_bold.start(), m_bold.end(), "bold", m_bold))
-            m_italic = italic_pattern.search(remaining)
-            if m_italic:
-                patterns.append((m_italic.start(), m_italic.end(), "italic", m_italic))
-            m_code = code_pattern.search(remaining)
-            if m_code:
-                patterns.append((m_code.start(), m_code.end(), "code", m_code))
-
-            if not patterns:
-                self.text.insert("end", remaining, "normal")
-                break
-
-            patterns.sort(key=lambda x: x[0])
-            start, end, ptype, match = patterns[0]
-
-            if start > 0:
-                self.text.insert("end", remaining[:start], "normal")
-
-            if ptype == "link":
-                link_text = match.group(1)
-                link_url = match.group(2)
-                tag_name = f"lnk_{id(match)}"
-                self.text.insert("end", link_text, ("link", tag_name))
-                self.text.tag_bind(tag_name, "<Button-1>",
-                                   lambda e, u=link_url: self.handle_link(u))
-            elif ptype == "bold":
-                self.text.insert("end", match.group(1), "bold")
-            elif ptype == "italic":
-                self.text.insert("end", match.group(1), "italic")
-            elif ptype == "code":
-                self.text.insert("end", match.group(1), "code")
-
-            remaining = remaining[end:]
+        if self.window:
+            self.window.set_title(f"RSSTRP — {site}/{filename}")
+        self.render_html_to_viewport(final_html)
 
     def handle_link(self, url):
         if url.startswith("rsstrp://"):
-            self.navigate(url.replace("rsstrp://", ""))
-        else:
-            import webbrowser
+            self.navigate(url)
+        elif url.startswith(("http://", "https://")):
             webbrowser.open(url)
+        else:
+            current_dir = os.path.dirname(self.current_page)
+            joined = urllib.parse.urljoin(f"{current_dir}/" if current_dir else "", url).lstrip("/")
+            self.navigate(f"rsstrp://{self.current_site}/{joined}")
 
     def render_error(self, msg):
-        self.text.config(state="normal")
-        self.text.delete("1.0", "end")
-        self.text.insert("end", "\n\n", "normal")
-        self.text.insert("end", "  ✗ ERROR\n", "h1")
-        self.text.insert("end", f"{'━' * 60}\n\n", "rule")
-        for line in msg.split("\n"):
-            self.text.insert("end", f"{line}\n", "error")
-        self.text.config(state="disabled")
-
-    def go_back(self):
-        if self.back_stack:
-            url = self.back_stack.pop()
-            self.navigate(url.replace("rsstrp://", ""))
-
-    def go_home(self):
-        self.back_stack.clear()
-        self.navigate("welcome.tar.go")
-
-    def show_menu(self):
-        menu = tk.Menu(self.root, tearoff=0, bg="#161b22", fg="#c9d1d9",
-                       activebackground="#238636", activeforeground="white",
-                       bd=0, font=("Segoe UI", 10))
-        menu.add_command(label="➕ Add Node", command=self.open_node_dialog)
-        menu.add_command(label="📁 Nodes", command=self.show_nodes)
-        menu.add_command(label="🔖 Bookmarks", command=self.show_bookmarks)
-        menu.add_command(label="🕐 History", command=self.show_history)
-        menu.add_separator()
-        menu.add_command(label="ℹ️ About", command=self.show_about)
-
-        try:
-            menu.tk_popup(self.root.winfo_pointerx(), self.root.winfo_pointery())
-        finally:
-            menu.grab_release()
-
-    def show_nodes(self):
-        nodes = self.config.get("nodes", {})
-        if not nodes:
-            messagebox.showinfo("Nodes", "No nodes configured.")
-            return
-        msg = "Nodes:\n\n"
-        for name, info in nodes.items():
-            marker = "  <-- default" if self.config.get("default_node") == name else ""
-            msg += f"  {name}{marker}\n"
-            msg += f"  github.com/{info['user']}/{info['repo']} ({info.get('branch','main')})\n\n"
-        messagebox.showinfo("Nodes", msg)
-
-    def show_bookmarks(self):
-        bms = self.config.get("bookmarks", [])
-        if not bms:
-            messagebox.showinfo("Bookmarks", "No bookmarks saved.")
-            return
-        win = tk.Toplevel(self.root)
-        win.title("Bookmarks")
-        win.geometry("400x300")
-        win.configure(bg="#0d1117")
-        win.transient(self.root)
-
-        lb = tk.Listbox(win, bg="#0d1117", fg="#c9d1d9", font=("Consolas", 11),
-                        selectbackground="#238636", bd=0, highlightthickness=0)
-        lb.pack(fill="both", expand=True, padx=10, pady=10)
-        for b in bms:
-            lb.insert("end", f"rsstrp://{b}")
-
-        def on_select(event):
-            sel = lb.curselection()
-            if sel:
-                url = lb.get(sel[0])
-                win.destroy()
-                self.navigate(url.replace("rsstrp://", ""))
-
-        lb.bind("<Double-Button-1>", on_select)
-
-    def show_history(self):
-        hist = self.config.get("history", [])[:20]
-        if not hist:
-            messagebox.showinfo("History", "No history yet.")
-            return
-        win = tk.Toplevel(self.root)
-        win.title("History")
-        win.geometry("400x300")
-        win.configure(bg="#0d1117")
-        win.transient(self.root)
-
-        lb = tk.Listbox(win, bg="#0d1117", fg="#c9d1d9", font=("Consolas", 11),
-                        selectbackground="#238636", bd=0, highlightthickness=0)
-        lb.pack(fill="both", expand=True, padx=10, pady=10)
-        for h in hist:
-            lb.insert("end", h)
-
-        def on_select(event):
-            sel = lb.curselection()
-            if sel:
-                url = lb.get(sel[0])
-                win.destroy()
-                self.navigate(url.replace("rsstrp://", ""))
-
-        lb.bind("<Double-Button-1>", on_select)
-
-    def show_about(self):
-        messagebox.showinfo("About RSSTRP",
-            "RSSTRP Browser v1.0\n\n"
-            "Remote Secure Send Transfer Receive Protocol\n\n"
-            "A minimal Markdown internet browser.\n"
-            "GitHub hosts the content.\n"
-            "No server required.\n\n"
-            "rsstrp://<site>.tar.go/<page>")
-
-    def on_motion(self, event):
-        tag = self.text.tag_names("@{},{}".format(event.x, event.y))
-        if any(t.startswith("lnk_") for t in tag):
-            self.text.config(cursor="hand2")
-        else:
-            self.text.config(cursor="xterm")
-
-    def on_close(self):
-        try:
-            shutil.rmtree(self.temp_dir, ignore_errors=True)
-        except:
-            pass
-        self.root.destroy()
+        escaped = html.escape(msg).replace("\n", "<br>")
+        err_html = f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    {GITHUB_DARK_CSS}
+</head>
+<body>
+    <div class="error-box">
+        <h2>✗ Error</h2>
+        <p>{escaped}</p>
+    </div>
+</body>
+</html>"""
+        self.render_html_to_viewport(err_html)
 
 # ── Main ────────────────────────────────────────────────────────────
 
 def main():
-    root = tk.Tk()
-    app = RSSTRPBrowser(root)
-    root.mainloop()
+    api = RSSTRPApi()
+    window = webview.create_window(
+        "RSSTRP Browser",
+        html=SHELL_HTML,
+        width=1060,
+        height=760,
+        js_api=api
+    )
+    api.attach(window)
+    webview.start()
 
 if __name__ == "__main__":
     main()
