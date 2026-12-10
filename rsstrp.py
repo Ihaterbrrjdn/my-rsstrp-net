@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-RSSTRP Browser - Full Web & Markdown Browser for the GitHub Internet
-Usage: python rsstrp-v4.py
-       (opens a single unified browser window)
+RSSTRP Browser - Chrome-Style Full-Size Web & Markdown Browser
+Usage: python rsstrp-v7.py
+       (opens maximized like Google Chrome with tabs, bookmarks bar, and full web/Markdown support)
 
 Maps rsstrp://<site>.tar.go/<file> to raw GitHub content.
+If no file/page is specified (e.g. rsstrp://welcome.tar.go), auto-routes to index.md.
 Supports full HTML5, CSS3, JavaScript, online CDNs, and Markdown.
+Thread-safe for Windows WebView2.
 """
 
 import os
 import json
 import html
+import queue
 import threading
 import urllib.request
 import urllib.parse
@@ -46,14 +49,14 @@ def parse_rsstrp(url):
         url = url[9:]
     parts = url.split("/", 1)
     site_part = parts[0]
-    page = parts[1].strip("/") if len(parts) > 1 and parts[1].strip("/") else ""
+    page = parts[1].strip("/") if len(parts) > 1 and parts[1].strip("/") else "index.md"
     if not site_part.endswith(".tar.go"):
         site_part += ".tar.go"
     return site_part, page
 
 def fetch_raw(url):
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "RSSTRP-Browser/3.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "RSSTRP-Browser/4.1"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             return resp.read().decode("utf-8", errors="replace"), resp.status
     except urllib.error.HTTPError as e:
@@ -66,12 +69,12 @@ def fetch_raw(url):
 def resolve_github_page(base_url, page):
     """
     Fetches exact filenames without blindly appending .md.
-    - Root site (no page): tries index.html, then index.md.
-    - Explicit filename with extension (e.g. page.html, readme.md, script.js): fetches exact file.
+    - Root site (no page specified, e.g. welcome.tar.go): auto-routes to index.md.
+    - Explicit filename with extension (e.g. app.html, notes.md): fetches exact file.
     - Extensionless path: tries exact filename first, then .html, then .md.
     """
     if not page:
-        candidates = ["index.html", "index.md"]
+        candidates = ["index.md"]
     elif "." in os.path.basename(page):
         candidates = [page]
     else:
@@ -98,11 +101,11 @@ GITHUB_DARK_CSS = """
         background-color: #0d1117;
         color: #c9d1d9;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-        font-size: 15px;
-        line-height: 1.6;
-        padding: 28px 40px;
+        font-size: 16px;
+        line-height: 1.65;
+        padding: 32px 48px;
         margin: 0 auto;
-        max-width: 960px;
+        max-width: 1040px;
     }
     h1, h2, h3, h4 {
         margin-top: 24px;
@@ -110,10 +113,10 @@ GITHUB_DARK_CSS = """
         font-weight: 600;
         line-height: 1.25;
     }
-    h1 { font-size: 2em; color: #58a6ff; border-bottom: 1px solid #30363d; padding-bottom: 8px; }
-    h2 { font-size: 1.5em; color: #7ee787; border-bottom: 1px solid #21262d; padding-bottom: 6px; }
+    h1 { font-size: 2.1em; color: #58a6ff; border-bottom: 1px solid #30363d; padding-bottom: 8px; }
+    h2 { font-size: 1.55em; color: #7ee787; border-bottom: 1px solid #21262d; padding-bottom: 6px; }
     h3 { font-size: 1.25em; color: #d2a8ff; }
-    h4 { font-size: 1em; color: #79c0ff; }
+    h4 { font-size: 1.05em; color: #79c0ff; }
     a { color: #58a6ff; text-decoration: none; }
     a:hover { text-decoration: underline; }
     code {
@@ -127,8 +130,8 @@ GITHUB_DARK_CSS = """
     pre {
         background-color: #161b22;
         border: 1px solid #30363d;
-        border-radius: 6px;
-        padding: 14px;
+        border-radius: 8px;
+        padding: 16px;
         overflow-x: auto;
     }
     pre code {
@@ -137,23 +140,23 @@ GITHUB_DARK_CSS = """
         color: #c9d1d9;
     }
     blockquote {
-        margin: 12px 0;
-        padding: 4px 16px;
+        margin: 14px 0;
+        padding: 6px 18px;
         color: #8b949e;
         border-left: 4px solid #30363d;
         background-color: #161b22;
     }
-    ul, ol { padding-left: 24px; }
-    li { margin: 4px 0; }
-    hr { border: 0; border-top: 1px solid #30363d; margin: 20px 0; }
+    ul, ol { padding-left: 26px; }
+    li { margin: 5px 0; }
+    hr { border: 0; border-top: 1px solid #30363d; margin: 24px 0; }
     table {
         border-collapse: collapse;
         width: 100%;
-        margin: 16px 0;
+        margin: 18px 0;
     }
     th, td {
         border: 1px solid #30363d;
-        padding: 8px 12px;
+        padding: 10px 14px;
         text-align: left;
     }
     th { background-color: #161b22; color: #f0f6fc; }
@@ -162,10 +165,10 @@ GITHUB_DARK_CSS = """
     .error-box {
         border: 1px solid #f85149;
         background-color: #161b22;
-        padding: 24px;
-        border-radius: 8px;
+        padding: 28px;
+        border-radius: 10px;
         color: #f85149;
-        margin-top: 20px;
+        margin-top: 24px;
     }
     .error-box h2 {
         color: #f85149;
@@ -175,7 +178,6 @@ GITHUB_DARK_CSS = """
 </style>
 """
 
-# Injected into rendered pages so relative & rsstrp:// links navigate inside the browser
 LINK_INTERCEPTOR_JS = """
 <script>
 document.addEventListener('click', function(e) {
@@ -186,13 +188,17 @@ document.addEventListener('click', function(e) {
 
     e.preventDefault();
     if (window.parent && window.parent !== window) {
-        window.parent.postMessage({ type: 'rsstrp-link', href: href }, '*');
+        window.parent.postMessage({
+            type: 'rsstrp-link',
+            href: href,
+            newTab: e.ctrlKey || e.metaKey || e.button === 1
+        }, '*');
     }
 }, true);
 </script>
 """
 
-# ── Unified Browser Shell UI (HTML/CSS/JS) ──────────────────────────
+# ── Chrome-Style Browser Shell UI ───────────────────────────────────
 
 SHELL_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -202,88 +208,249 @@ SHELL_HTML = """<!DOCTYPE html>
 <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body, html {
-        height: 100%;
-        width: 100%;
-        background: #0d1117;
-        color: #c9d1d9;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+        height: 100vh;
+        width: 100vw;
+        background: #202124;
+        color: #e8eaed;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
         display: flex;
         flex-direction: column;
         overflow: hidden;
+        user-select: none;
     }
+
+    /* ── Chrome Tab Strip ── */
+    #tab-strip {
+        height: 38px;
+        background: #202124;
+        display: flex;
+        align-items: flex-end;
+        padding: 6px 10px 0 10px;
+        gap: 4px;
+        flex-shrink: 0;
+        overflow-x: auto;
+    }
+    #tab-strip::-webkit-scrollbar { display: none; }
+    .tab {
+        height: 32px;
+        min-width: 140px;
+        max-width: 240px;
+        flex: 1;
+        background: #292a2d;
+        color: #9aa0a6;
+        border-radius: 8px 8px 0 0;
+        display: flex;
+        align-items: center;
+        padding: 0 10px 0 12px;
+        gap: 8px;
+        font-size: 12px;
+        cursor: pointer;
+        position: relative;
+        transition: background 0.12s;
+    }
+    .tab:hover { background: #323639; color: #e8eaed; }
+    .tab.active {
+        background: #35363a;
+        color: #e8eaed;
+        font-weight: 500;
+    }
+    .tab-icon {
+        font-size: 12px;
+        flex-shrink: 0;
+    }
+    .tab-title {
+        flex: 1;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .tab-close {
+        width: 18px;
+        height: 18px;
+        border-radius: 50%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 12px;
+        color: #9aa0a6;
+        flex-shrink: 0;
+    }
+    .tab-close:hover { background: rgba(255,255,255,0.15); color: #fff; }
+    #new-tab-btn {
+        width: 28px;
+        height: 28px;
+        margin-bottom: 2px;
+        border-radius: 50%;
+        border: none;
+        background: transparent;
+        color: #9aa0a6;
+        font-size: 18px;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+    }
+    #new-tab-btn:hover { background: #323639; color: #e8eaed; }
+
+    /* ── Chrome Omnibox Toolbar ── */
     #toolbar {
-        height: 46px;
-        background: #161b22;
-        border-bottom: 1px solid #30363d;
+        height: 44px;
+        background: #35363a;
         display: flex;
         align-items: center;
         padding: 0 10px;
         gap: 6px;
         flex-shrink: 0;
     }
-    .btn {
-        background: #21262d;
-        color: #c9d1d9;
-        border: 1px solid #30363d;
-        border-radius: 6px;
-        height: 32px;
-        padding: 0 11px;
-        font-size: 13px;
+    .chrome-btn {
+        width: 30px;
+        height: 30px;
+        border-radius: 50%;
+        border: none;
+        background: transparent;
+        color: #e8eaed;
+        font-size: 15px;
         cursor: pointer;
         display: flex;
         align-items: center;
         justify-content: center;
+        flex-shrink: 0;
     }
-    .btn:hover { background: #30363d; }
-    .btn-go {
-        background: #238636;
-        border-color: #2ea043;
-        color: #ffffff;
-        font-weight: 600;
-        padding: 0 16px;
-    }
-    .btn-go:hover { background: #2ea043; }
-    #addr {
+    .chrome-btn:hover { background: rgba(255,255,255,0.1); }
+    .chrome-btn:disabled { opacity: 0.35; cursor: default; }
+    .chrome-btn:disabled:hover { background: transparent; }
+
+    #omnibox-wrap {
         flex: 1;
         height: 32px;
-        background: #0d1117;
-        color: #c9d1d9;
-        border: 1px solid #30363d;
-        border-radius: 6px;
+        background: #202124;
+        border: 1px solid transparent;
+        border-radius: 16px;
+        display: flex;
+        align-items: center;
         padding: 0 12px;
+        gap: 8px;
+    }
+    #omnibox-wrap:focus-within {
+        background: #202124;
+        border-color: #8ab4f8;
+        box-shadow: 0 0 0 1px #8ab4f8;
+    }
+    #protocol-badge {
+        font-size: 11px;
+        color: #8ab4f8;
+        background: rgba(138, 180, 248, 0.14);
+        padding: 2px 7px;
+        border-radius: 10px;
+        font-weight: 600;
+        flex-shrink: 0;
+    }
+    #addr {
+        flex: 1;
+        background: transparent;
+        border: none;
+        color: #e8eaed;
         font-family: Consolas, "Liberation Mono", Menlo, monospace;
         font-size: 13px;
         outline: none;
     }
-    #addr:focus { border-color: #58a6ff; }
-    #viewport {
+    #star-btn {
+        background: transparent;
+        border: none;
+        color: #9aa0a6;
+        font-size: 15px;
+        cursor: pointer;
+        padding: 2px 4px;
+        border-radius: 50%;
+    }
+    #star-btn:hover { color: #fdd663; background: rgba(255,255,255,0.08); }
+    #star-btn.bookmarked { color: #8ab4f8; }
+
+    #node-pill {
+        background: #292a2d;
+        border: 1px solid #3c4043;
+        color: #81c995;
+        font-size: 11px;
+        padding: 4px 10px;
+        border-radius: 12px;
+        cursor: pointer;
+        white-space: nowrap;
+        flex-shrink: 0;
+    }
+    #node-pill:hover { background: #3c4043; }
+
+    /* ── Chrome Bookmarks Bar ── */
+    #bookmarks-bar {
+        height: 30px;
+        background: #35363a;
+        border-bottom: 1px solid #202124;
+        display: flex;
+        align-items: center;
+        padding: 0 12px;
+        gap: 6px;
+        overflow-x: auto;
+        flex-shrink: 0;
+    }
+    #bookmarks-bar::-webkit-scrollbar { display: none; }
+    .bm-chip {
+        height: 22px;
+        padding: 0 9px;
+        border-radius: 11px;
+        background: transparent;
+        color: #bdc1c6;
+        font-size: 12px;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        cursor: pointer;
+        white-space: nowrap;
+    }
+    .bm-chip:hover { background: rgba(255,255,255,0.1); color: #fff; }
+
+    /* ── Viewport Container ── */
+    #viewport-container {
         flex: 1;
         width: 100%;
-        border: none;
+        position: relative;
         background: #0d1117;
     }
+    .tab-frame {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        border: none;
+        background: #0d1117;
+        display: none;
+    }
+    .tab-frame.active { display: block; }
+
+    /* ── Subtle Status Bar ── */
     #statusbar {
-        height: 24px;
-        background: #010409;
-        border-top: 1px solid #21262d;
-        color: #8b949e;
+        height: 22px;
+        background: #202124;
+        border-top: 1px solid #292a2d;
+        color: #9aa0a6;
         font-family: Consolas, monospace;
         font-size: 11px;
         display: flex;
         align-items: center;
+        justify-content: space-between;
         padding: 0 12px;
         flex-shrink: 0;
     }
-    /* Dropdown Menu */
+
+    /* ── Chrome 3-Dots Dropdown Menu ── */
     #menu-dropdown {
         position: absolute;
-        top: 44px;
+        top: 80px;
         right: 10px;
-        background: #161b22;
-        border: 1px solid #30363d;
+        background: #292a2d;
+        border: 1px solid #3c4043;
         border-radius: 8px;
-        width: 200px;
-        box-shadow: 0 8px 24px rgba(0,0,0,0.6);
+        width: 230px;
+        box-shadow: 0 8px 24px rgba(0,0,0,0.65);
         display: none;
         flex-direction: column;
         padding: 6px 0;
@@ -291,19 +458,22 @@ SHELL_HTML = """<!DOCTYPE html>
     }
     #menu-dropdown.open { display: flex; }
     .menu-item {
-        padding: 8px 14px;
+        padding: 8px 16px;
         font-size: 13px;
         cursor: pointer;
-        color: #c9d1d9;
+        color: #e8eaed;
+        display: flex;
+        justify-content: space-between;
     }
-    .menu-item:hover { background: #238636; color: #fff; }
-    .menu-sep { height: 1px; background: #30363d; margin: 4px 0; }
+    .menu-item:hover { background: #3c4043; }
+    .menu-shortcut { color: #9aa0a6; font-size: 11px; }
+    .menu-sep { height: 1px; background: #3c4043; margin: 4px 0; }
 
-    /* Modal Overlay */
+    /* ── Modals ── */
     #modal-overlay {
         position: fixed;
         inset: 0;
-        background: rgba(1, 4, 9, 0.75);
+        background: rgba(0, 0, 0, 0.7);
         display: none;
         align-items: center;
         justify-content: center;
@@ -311,32 +481,51 @@ SHELL_HTML = """<!DOCTYPE html>
     }
     #modal-overlay.open { display: flex; }
     #modal-box {
-        background: #161b22;
-        border: 1px solid #30363d;
-        border-radius: 10px;
-        width: 420px;
+        background: #292a2d;
+        border: 1px solid #3c4043;
+        border-radius: 12px;
+        width: 440px;
         max-width: 92vw;
-        padding: 20px;
-        box-shadow: 0 12px 32px rgba(0,0,0,0.7);
+        padding: 22px;
+        box-shadow: 0 12px 36px rgba(0,0,0,0.75);
     }
-    #modal-title { font-size: 16px; font-weight: 600; margin-bottom: 14px; color: #f0f6fc; }
+    #modal-title { font-size: 16px; font-weight: 600; margin-bottom: 14px; color: #e8eaed; }
     .field { margin-bottom: 12px; }
-    .field label { display: block; font-size: 12px; color: #8b949e; margin-bottom: 4px; }
+    .field label { display: block; font-size: 12px; color: #9aa0a6; margin-bottom: 4px; }
     .field input {
         width: 100%;
-        height: 32px;
-        background: #0d1117;
-        border: 1px solid #30363d;
+        height: 34px;
+        background: #202124;
+        border: 1px solid #3c4043;
         border-radius: 6px;
-        color: #c9d1d9;
+        color: #e8eaed;
         padding: 0 10px;
         font-family: Consolas, monospace;
         font-size: 13px;
     }
+    .field input:focus { border-color: #8ab4f8; outline: none; }
     .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+    .modal-btn {
+        height: 32px;
+        padding: 0 14px;
+        border-radius: 6px;
+        border: 1px solid #3c4043;
+        background: #35363a;
+        color: #e8eaed;
+        font-size: 13px;
+        cursor: pointer;
+    }
+    .modal-btn:hover { background: #3c4043; }
+    .modal-btn.primary {
+        background: #8ab4f8;
+        color: #202124;
+        border-color: #8ab4f8;
+        font-weight: 600;
+    }
+    .modal-btn.primary:hover { background: #aecbfa; }
     .list-item {
-        padding: 8px 10px;
-        border-bottom: 1px solid #21262d;
+        padding: 9px 12px;
+        border-bottom: 1px solid #3c4043;
         font-family: Consolas, monospace;
         font-size: 12px;
         cursor: pointer;
@@ -344,33 +533,59 @@ SHELL_HTML = """<!DOCTYPE html>
         justify-content: space-between;
         align-items: center;
     }
-    .list-item:hover { background: #21262d; }
-    .list-scroll { max-height: 260px; overflow-y: auto; border: 1px solid #30363d; border-radius: 6px; }
+    .list-item:hover { background: #35363a; }
+    .list-scroll { max-height: 280px; overflow-y: auto; border: 1px solid #3c4043; border-radius: 8px; background: #202124; }
 </style>
 </head>
 <body>
+    <!-- Chrome Tab Bar -->
+    <div id="tab-strip">
+        <button id="new-tab-btn" onclick="createTab('welcome.tar.go')" title="New Tab (Ctrl+T)">+</button>
+    </div>
+
+    <!-- Chrome Navigation & Omnibox Bar -->
     <div id="toolbar">
-        <button class="btn" onclick="pywebview.api.go_back()" title="Back">◀</button>
-        <button class="btn" onclick="pywebview.api.go_home()" title="Home">🏠</button>
-        <input id="addr" type="text" placeholder="rsstrp://welcome.tar.go" onkeydown="if(event.key==='Enter') go()">
-        <button class="btn btn-go" onclick="go()">Go</button>
-        <button class="btn" onclick="pywebview.api.bookmark_current()" title="Bookmark this page">★</button>
-        <button class="btn" onclick="toggleMenu(event)" title="Menu">☰</button>
+        <button class="chrome-btn" id="btn-back" onclick="tabBack()" title="Back (Alt+Left)">&#8592;</button>
+        <button class="chrome-btn" id="btn-fwd" onclick="tabForward()" title="Forward (Alt+Right)">&#8594;</button>
+        <button class="chrome-btn" id="btn-reload" onclick="tabReload()" title="Reload (Ctrl+R)">&#8635;</button>
+        <button class="chrome-btn" onclick="navigateActive('welcome.tar.go')" title="Home">&#8962;</button>
+
+        <div id="omnibox-wrap">
+            <span id="protocol-badge">RSSTRP</span>
+            <input id="addr" type="text" placeholder="Search or enter rsstrp://<site>.tar.go/<file>" onkeydown="if(event.key==='Enter') go()">
+            <button id="star-btn" onclick="toggleCurrentBookmark()" title="Bookmark this tab">&#9734;</button>
+        </div>
+
+        <div id="node-pill" onclick="openNodesModal()" title="Active GitHub Node">No Node</div>
+        <button class="chrome-btn" onclick="toggleMenu(event)" title="Customize and control RSSTRP">&#8942;</button>
     </div>
 
+    <!-- Chrome Bookmarks Bar -->
+    <div id="bookmarks-bar"></div>
+
+    <!-- Multi-Tab Viewport Container -->
+    <div id="viewport-container"></div>
+
+    <!-- Status Bar -->
+    <div id="statusbar">
+        <span id="status-left">Ready</span>
+        <span id="status-right">RSSTRP Engine v4.1</span>
+    </div>
+
+    <!-- Chrome 3-Dot Menu -->
     <div id="menu-dropdown">
-        <div class="menu-item" onclick="openAddNodeModal()">➕ Add GitHub Node</div>
-        <div class="menu-item" onclick="openNodesModal()">📁 Manage Nodes</div>
-        <div class="menu-item" onclick="openBookmarksModal()">🔖 Bookmarks</div>
-        <div class="menu-item" onclick="openHistoryModal()">🕐 History</div>
+        <div class="menu-item" onclick="createTab('welcome.tar.go')">New tab <span class="menu-shortcut">Ctrl+T</span></div>
         <div class="menu-sep"></div>
-        <div class="menu-item" onclick="openAboutModal()">ℹ️ About RSSTRP</div>
+        <div class="menu-item" onclick="openAddNodeModal()">Add GitHub node...</div>
+        <div class="menu-item" onclick="openNodesModal()">Manage nodes</div>
+        <div class="menu-sep"></div>
+        <div class="menu-item" onclick="openBookmarksModal()">Bookmarks</div>
+        <div class="menu-item" onclick="openHistoryModal()">History <span class="menu-shortcut">Ctrl+H</span></div>
+        <div class="menu-sep"></div>
+        <div class="menu-item" onclick="openAboutModal()">About RSSTRP</div>
     </div>
 
-    <iframe id="viewport" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"></iframe>
-
-    <div id="statusbar">Ready</div>
-
+    <!-- Modal Dialog -->
     <div id="modal-overlay" onclick="if(event.target===this) closeModal()">
         <div id="modal-box">
             <div id="modal-title">Modal</div>
@@ -379,37 +594,278 @@ SHELL_HTML = """<!DOCTYPE html>
     </div>
 
 <script>
+    let tabs = [];
+    let activeTabId = null;
+    let tabCounter = 0;
+    let cachedState = { default_node: null, nodes: {}, bookmarks: [], history: [] };
+
+    function getActiveTab() {
+        return tabs.find(t => t.id === activeTabId) || null;
+    }
+
+    function createTab(initialUrl = 'welcome.tar.go') {
+        const id = 'tab_' + (++tabCounter);
+        const iframe = document.createElement('iframe');
+        iframe.id = 'frame_' + id;
+        iframe.className = 'tab-frame';
+        iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-modals');
+        document.getElementById('viewport-container').appendChild(iframe);
+
+        const tabObj = {
+            id: id,
+            title: 'New Tab',
+            url: '',
+            history: [],
+            historyIndex: -1,
+            status: 'Ready'
+        };
+        tabs.push(tabObj);
+        switchTab(id);
+
+        if (initialUrl) {
+            navigateTab(id, initialUrl, true);
+        }
+        return id;
+    }
+
+    function closeTab(id, e) {
+        if (e) e.stopPropagation();
+        const idx = tabs.findIndex(t => t.id === id);
+        if (idx === -1) return;
+
+        const frame = document.getElementById('frame_' + id);
+        if (frame) frame.remove();
+        tabs.splice(idx, 1);
+
+        if (tabs.length === 0) {
+            createTab('welcome.tar.go');
+            return;
+        }
+        if (activeTabId === id) {
+            const nextIdx = Math.min(idx, tabs.length - 1);
+            switchTab(tabs[nextIdx].id);
+        } else {
+            renderTabStrip();
+        }
+    }
+
+    function switchTab(id) {
+        activeTabId = id;
+        document.querySelectorAll('.tab-frame').forEach(f => f.classList.remove('active'));
+        const activeFrame = document.getElementById('frame_' + id);
+        if (activeFrame) activeFrame.classList.add('active');
+
+        const tab = getActiveTab();
+        if (tab) {
+            document.getElementById('addr').value = tab.url;
+            document.getElementById('status-left').textContent = tab.status;
+            document.title = tab.title + ' - RSSTRP Browser';
+            updateNavButtons(tab);
+            updateStarButton(tab.url);
+        }
+        renderTabStrip();
+    }
+
+    function renderTabStrip() {
+        const strip = document.getElementById('tab-strip');
+        const newBtn = document.getElementById('new-tab-btn');
+        strip.querySelectorAll('.tab').forEach(el => el.remove());
+
+        tabs.forEach(t => {
+            const el = document.createElement('div');
+            el.className = 'tab' + (t.id === activeTabId ? ' active' : '');
+            el.onclick = () => switchTab(t.id);
+            el.innerHTML = `
+                <span class="tab-icon">&#127760;</span>
+                <span class="tab-title">${escapeHtml(t.title)}</span>
+                <span class="tab-close" onclick="closeTab('${t.id}', event)" title="Close tab">&#10005;</span>
+            `;
+            strip.insertBefore(el, newBtn);
+        });
+    }
+
+    function updateNavButtons(tab) {
+        document.getElementById('btn-back').disabled = !(tab && tab.historyIndex > 0);
+        document.getElementById('btn-fwd').disabled = !(tab && tab.historyIndex < tab.history.length - 1);
+    }
+
+    function updateStarButton(url) {
+        const star = document.getElementById('star-btn');
+        const isBm = (cachedState.bookmarks || []).includes(url);
+        star.innerHTML = isBm ? '&#9733;' : '&#9734;';
+        star.classList.toggle('bookmarked', isBm);
+    }
+
+    function renderBookmarksBar() {
+        const bar = document.getElementById('bookmarks-bar');
+        const bms = cachedState.bookmarks || [];
+        let html = `<div class="bm-chip" onclick="navigateActive('welcome.tar.go')">&#8962; Home</div>`;
+        bms.forEach(u => {
+            const label = u.replace('rsstrp://', '');
+            html += `<div class="bm-chip" onclick="navigateActive('${u}')">&#128196; ${escapeHtml(label)}</div>`;
+        });
+        bar.innerHTML = html;
+    }
+
     function go() {
         const val = document.getElementById('addr').value.trim();
-        if (val) pywebview.api.navigate(val);
+        if (val) navigateActive(val);
     }
 
-    function setAddress(url) {
-        document.getElementById('addr').value = url;
+    function navigateActive(url) {
+        if (!activeTabId) createTab(url);
+        else navigateTab(activeTabId, url, true);
     }
 
-    function setStatus(msg) {
-        document.getElementById('statusbar').textContent = msg;
+    function navigateTab(tabId, url, pushHistory = true) {
+        const tab = tabs.find(t => t.id === tabId);
+        if (!tab) return;
+        tab.status = 'Fetching ' + url + ' ...';
+        if (tab.id === activeTabId) {
+            document.getElementById('status-left').textContent = tab.status;
+        }
+        pywebview.api.fetch_page(tabId, url, pushHistory);
     }
 
-    function loadPageHtml(htmlContent) {
-        const frame = document.getElementById('viewport');
-        frame.srcdoc = htmlContent;
+    function tabBack() {
+        const tab = getActiveTab();
+        if (tab && tab.historyIndex > 0) {
+            tab.historyIndex--;
+            const targetUrl = tab.history[tab.historyIndex];
+            navigateTab(tab.id, targetUrl, false);
+        }
     }
+
+    function tabForward() {
+        const tab = getActiveTab();
+        if (tab && tab.historyIndex < tab.history.length - 1) {
+            tab.historyIndex++;
+            const targetUrl = tab.history[tab.historyIndex];
+            navigateTab(tab.id, targetUrl, false);
+        }
+    }
+
+    function tabReload() {
+        const tab = getActiveTab();
+        if (tab && tab.url) {
+            navigateTab(tab.id, tab.url, false);
+        }
+    }
+
+    async function toggleCurrentBookmark() {
+        const tab = getActiveTab();
+        if (!tab || !tab.url) return;
+        cachedState = await pywebview.api.toggle_bookmark(tab.url);
+        updateStarButton(tab.url);
+        renderBookmarksBar();
+    }
+
+    function applyUpdate(msg) {
+        if (msg.open_add_node) {
+            openAddNodeModal();
+        }
+        if (msg.state) {
+            cachedState = msg.state;
+            const defNode = cachedState.default_node;
+            const nodePill = document.getElementById('node-pill');
+            if (defNode && cachedState.nodes[defNode]) {
+                const n = cachedState.nodes[defNode];
+                nodePill.textContent = `${defNode} (${n.user}/${n.repo})`;
+            } else {
+                nodePill.textContent = 'No Node (Click to Setup)';
+            }
+            renderBookmarksBar();
+            const activeTab = getActiveTab();
+            if (activeTab) updateStarButton(activeTab.url);
+        }
+        if (msg.tab_id) {
+            const tab = tabs.find(t => t.id === msg.tab_id);
+            if (!tab) return;
+            if (msg.title) tab.title = msg.title;
+            if (msg.url) {
+                tab.url = msg.url;
+                if (msg.push_history) {
+                    tab.history = tab.history.slice(0, tab.historyIndex + 1);
+                    if (tab.history[tab.history.length - 1] !== msg.url) {
+                        tab.history.push(msg.url);
+                        tab.historyIndex = tab.history.length - 1;
+                    }
+                }
+            }
+            if (msg.status) tab.status = msg.status;
+            if (msg.html !== undefined) {
+                const frame = document.getElementById('frame_' + tab.id);
+                if (frame) frame.srcdoc = msg.html;
+            }
+            if (tab.id === activeTabId) {
+                document.getElementById('addr').value = tab.url;
+                document.getElementById('status-left').textContent = tab.status;
+                document.title = tab.title + ' - RSSTRP Browser';
+                updateNavButtons(tab);
+                updateStarButton(tab.url);
+            }
+            renderTabStrip();
+        }
+    }
+
+    setInterval(async () => {
+        if (!window.pywebview || !window.pywebview.api) return;
+        try {
+            const items = await pywebview.api.poll_updates();
+            if (Array.isArray(items)) {
+                for (const item of items) applyUpdate(item);
+            }
+        } catch (e) {}
+    }, 50);
+
+    window.addEventListener('message', async (event) => {
+        if (event.data && event.data.type === 'rsstrp-link') {
+            const activeTab = getActiveTab();
+            const currentUrl = activeTab ? activeTab.url : '';
+            const resolved = await pywebview.api.resolve_link(currentUrl, event.data.href);
+            if (resolved.external) {
+                pywebview.api.open_external(resolved.url);
+            } else if (event.data.newTab) {
+                createTab(resolved.url);
+            } else {
+                navigateActive(resolved.url);
+            }
+        }
+    });
+
+    document.addEventListener('keydown', (e) => {
+        if (e.ctrlKey && e.key.toLowerCase() === 't') {
+            e.preventDefault();
+            createTab('welcome.tar.go');
+        } else if (e.ctrlKey && e.key.toLowerCase() === 'w') {
+            e.preventDefault();
+            if (activeTabId) closeTab(activeTabId);
+        } else if (e.ctrlKey && e.key.toLowerCase() === 'l') {
+            e.preventDefault();
+            const addr = document.getElementById('addr');
+            addr.focus();
+            addr.select();
+        } else if (e.ctrlKey && e.key.toLowerCase() === 'r') {
+            e.preventDefault();
+            tabReload();
+        } else if (e.ctrlKey && e.key.toLowerCase() === 'h') {
+            e.preventDefault();
+            openHistoryModal();
+        } else if (e.altKey && e.key === 'ArrowLeft') {
+            e.preventDefault();
+            tabBack();
+        } else if (e.altKey && e.key === 'ArrowRight') {
+            e.preventDefault();
+            tabForward();
+        }
+    });
 
     function toggleMenu(e) {
         e.stopPropagation();
         document.getElementById('menu-dropdown').classList.toggle('open');
     }
-
     document.addEventListener('click', () => {
         document.getElementById('menu-dropdown').classList.remove('open');
-    });
-
-    window.addEventListener('message', (event) => {
-        if (event.data && event.data.type === 'rsstrp-link') {
-            pywebview.api.handle_link(event.data.href);
-        }
     });
 
     function openModal(title, bodyHtml) {
@@ -417,7 +873,6 @@ SHELL_HTML = """<!DOCTYPE html>
         document.getElementById('modal-body').innerHTML = bodyHtml;
         document.getElementById('modal-overlay').classList.add('open');
     }
-
     function closeModal() {
         document.getElementById('modal-overlay').classList.remove('open');
     }
@@ -429,116 +884,119 @@ SHELL_HTML = """<!DOCTYPE html>
             <div class="field"><label>Repository Name</label><input id="n-repo" placeholder="rsstrp-sites"></div>
             <div class="field"><label>Branch</label><input id="n-branch" value="main"></div>
             <div class="modal-actions">
-                <button class="btn" onclick="closeModal()">Cancel</button>
-                <button class="btn btn-go" onclick="submitNode()">Save & Connect</button>
+                <button class="modal-btn" onclick="closeModal()">Cancel</button>
+                <button class="modal-btn primary" onclick="submitNode()">Save & Connect</button>
             </div>
         `);
     }
 
-    function submitNode() {
+    async function submitNode() {
         const name = document.getElementById('n-name').value.trim();
         const user = document.getElementById('n-user').value.trim();
         const repo = document.getElementById('n-repo').value.trim();
         const branch = document.getElementById('n-branch').value.trim() || 'main';
         if (name && user && repo) {
             closeModal();
-            pywebview.api.add_node(name, user, repo, branch);
+            cachedState = await pywebview.api.add_node(name, user, repo, branch);
+            applyUpdate({ state: cachedState });
+            navigateActive('welcome.tar.go');
         }
     }
 
-    async function openNodesModal() {
-        const data = await pywebview.api.get_state();
-        const nodes = data.nodes || {};
-        const defNode = data.default_node;
+    function openNodesModal() {
+        const nodes = cachedState.nodes || {};
+        const defNode = cachedState.default_node;
         const keys = Object.keys(nodes);
         if (!keys.length) {
-            openModal('Nodes', '<p style="color:#8b949e;font-size:13px;">No nodes configured yet.</p><div class="modal-actions"><button class="btn btn-go" onclick="openAddNodeModal()">Add Node</button></div>');
+            openModal('GitHub Nodes', '<p style="color:#9aa0a6;font-size:13px;">No nodes configured yet.</p><div class="modal-actions"><button class="modal-btn primary" onclick="openAddNodeModal()">Add Node</button></div>');
             return;
         }
         let rows = keys.map(k => {
             const info = nodes[k];
-            const active = k === defNode ? ' <span style="color:#7ee787;">(active)</span>' : '';
-            return `<div class="list-item" onclick="pywebview.api.set_default_node('${k}'); closeModal();">
-                <div><strong>${k}</strong>${active}<br><span style="color:#8b949e;">github.com/${info.user}/${info.repo} (${info.branch || 'main'})</span></div>
+            const active = k === defNode ? ' <span style="color:#81c995;">(Active)</span>' : '';
+            return `<div class="list-item" onclick="selectNode('${k}')">
+                <div><strong>${escapeHtml(k)}</strong>${active}<br><span style="color:#9aa0a6;">github.com/${escapeHtml(info.user)}/${escapeHtml(info.repo)} (${escapeHtml(info.branch || 'main')})</span></div>
             </div>`;
         }).join('');
-        openModal('Select Active Node', `<div class="list-scroll">${rows}</div><div class="modal-actions"><button class="btn" onclick="closeModal()">Close</button></div>`);
+        openModal('Select Active GitHub Node', `<div class="list-scroll">${rows}</div><div class="modal-actions"><button class="modal-btn" onclick="openAddNodeModal()">+ Add New</button><button class="modal-btn" onclick="closeModal()">Close</button></div>`);
     }
 
-    async function openBookmarksModal() {
-        const data = await pywebview.api.get_state();
-        const bms = data.bookmarks || [];
+    async function selectNode(name) {
+        closeModal();
+        cachedState = await pywebview.api.set_default_node(name);
+        applyUpdate({ state: cachedState });
+        navigateActive('welcome.tar.go');
+    }
+
+    function openBookmarksModal() {
+        const bms = cachedState.bookmarks || [];
         if (!bms.length) {
-            openModal('Bookmarks', '<p style="color:#8b949e;font-size:13px;">No bookmarks saved yet. Click ★ in the toolbar to bookmark a page.</p><div class="modal-actions"><button class="btn" onclick="closeModal()">Close</button></div>');
+            openModal('Bookmarks', '<p style="color:#9aa0a6;font-size:13px;">No bookmarks yet. Click &#9734; in the address bar to save a page.</p><div class="modal-actions"><button class="modal-btn" onclick="closeModal()">Close</button></div>');
             return;
         }
-        let rows = bms.map(b => `<div class="list-item" onclick="pywebview.api.navigate('${b}'); closeModal();">${b}</div>`).join('');
-        openModal('Bookmarks', `<div class="list-scroll">${rows}</div><div class="modal-actions"><button class="btn" onclick="closeModal()">Close</button></div>`);
+        let rows = bms.map(b => `<div class="list-item" onclick="navigateActive('${b}'); closeModal();">${escapeHtml(b)}</div>`).join('');
+        openModal('Bookmarks', `<div class="list-scroll">${rows}</div><div class="modal-actions"><button class="modal-btn" onclick="closeModal()">Close</button></div>`);
     }
 
-    async function openHistoryModal() {
-        const data = await pywebview.api.get_state();
-        const hist = (data.history || []).slice(0, 25);
+    function openHistoryModal() {
+        const hist = (cachedState.history || []).slice(0, 30);
         if (!hist.length) {
-            openModal('History', '<p style="color:#8b949e;font-size:13px;">No history yet.</p><div class="modal-actions"><button class="btn" onclick="closeModal()">Close</button></div>');
+            openModal('History', '<p style="color:#9aa0a6;font-size:13px;">No browsing history yet.</p><div class="modal-actions"><button class="modal-btn" onclick="closeModal()">Close</button></div>');
             return;
         }
-        let rows = hist.map(h => `<div class="list-item" onclick="pywebview.api.navigate('${h}'); closeModal();">${h}</div>`).join('');
-        openModal('History', `<div class="list-scroll">${rows}</div><div class="modal-actions"><button class="btn" onclick="closeModal()">Close</button></div>`);
+        let rows = hist.map(h => `<div class="list-item" onclick="navigateActive('${h}'); closeModal();">${escapeHtml(h)}</div>`).join('');
+        openModal('History', `<div class="list-scroll">${rows}</div><div class="modal-actions"><button class="modal-btn" onclick="closeModal()">Close</button></div>`);
     }
 
     function openAboutModal() {
-        openModal('About RSSTRP Browser v3.0', `
-            <p style="font-size:13px;line-height:1.6;color:#c9d1d9;">
-                <strong>Remote Secure Send Transfer Receive Protocol</strong><br><br>
-                Full HTML5, CSS3, JavaScript, CDN & Markdown browser powered by GitHub repositories.<br><br>
-                Address format:<br>
-                <code style="background:#0d1117;padding:3px 6px;border-radius:4px;">rsstrp://&lt;site&gt;.tar.go/&lt;file&gt;</code>
+        openModal('About RSSTRP Browser', `
+            <p style="font-size:13px;line-height:1.6;color:#bdc1c6;">
+                <strong>RSSTRP Browser v4.1</strong><br>
+                Remote Secure Send Transfer Receive Protocol<br><br>
+                Full-screen Chrome-style browser for HTML5, CSS3, JavaScript, online CDNs, and Markdown hosted on GitHub repositories.<br><br>
+                Shortcuts: <code>Ctrl+T</code> New Tab &bull; <code>Ctrl+W</code> Close Tab &bull; <code>Ctrl+L</code> Address Bar &bull; <code>Ctrl+R</code> Reload
             </p>
-            <div class="modal-actions"><button class="btn btn-go" onclick="closeModal()">OK</button></div>
+            <div class="modal-actions"><button class="modal-btn primary" onclick="closeModal()">Done</button></div>
         `);
     }
 
-    window.addEventListener('pywebviewready', () => {
-        pywebview.api.on_ready();
+    function escapeHtml(str) {
+        return String(str).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+    }
+
+    window.addEventListener('pywebviewready', async () => {
+        cachedState = await pywebview.api.get_state();
+        applyUpdate({ state: cachedState });
+        if (!cachedState.default_node) {
+            createTab('');
+            openAddNodeModal();
+        } else {
+            createTab('welcome.tar.go');
+        }
     });
 </script>
 </body>
 </html>
 """
 
-# ── Python Backend API ──────────────────────────────────────────────
+# ── Thread-Safe Python Backend API ──────────────────────────────────
 
 class RSSTRPApi:
     def __init__(self):
-        self.window = None
         self.config = load_config()
-        self.current_site = ""
-        self.current_page = ""
-        self.back_stack = []
+        self._ui_queue = queue.Queue()
 
-    def attach(self, window):
-        self.window = window
+    def _push_ui(self, **kwargs):
+        self._ui_queue.put(kwargs)
 
-    def js_call(self, code):
-        if self.window:
-            self.window.evaluate_js(code)
-
-    def set_status(self, text):
-        self.js_call(f"setStatus({json.dumps(text)})")
-
-    def set_address(self, url):
-        self.js_call(f"setAddress({json.dumps(url)})")
-
-    def render_html_to_viewport(self, full_html):
-        self.js_call(f"loadPageHtml({json.dumps(full_html)})")
-
-    def on_ready(self):
-        if not self.config.get("default_node"):
-            self.js_call("openAddNodeModal()")
-            self.render_error("No GitHub node configured yet. Add a node to start browsing.")
-        else:
-            self.navigate("welcome.tar.go")
+    def poll_updates(self):
+        items = []
+        while True:
+            try:
+                items.append(self._ui_queue.get_nowait())
+            except queue.Empty:
+                break
+        return items
 
     def get_state(self):
         return self.config
@@ -547,52 +1005,41 @@ class RSSTRPApi:
         self.config["nodes"][name] = {"user": user, "repo": repo, "branch": branch}
         self.config["default_node"] = name
         save_config(self.config)
-        self.set_status(f"Node added: {name}")
-        self.navigate("welcome.tar.go")
+        return self.config
 
     def set_default_node(self, name):
         if name in self.config.get("nodes", {}):
             self.config["default_node"] = name
             save_config(self.config)
-            self.set_status(f"Switched to node: {name}")
-            self.navigate("welcome.tar.go")
+        return self.config
 
-    def bookmark_current(self):
-        if not self.current_site:
-            return
-        url = f"rsstrp://{self.current_site}/{self.current_page}".rstrip("/")
+    def toggle_bookmark(self, url):
         bms = self.config.setdefault("bookmarks", [])
-        if url not in bms:
-            bms.insert(0, url)
-            save_config(self.config)
-            self.set_status(f"Bookmarked {url}")
+        if url in bms:
+            bms.remove(url)
         else:
-            self.set_status(f"Already bookmarked: {url}")
+            bms.insert(0, url)
+        save_config(self.config)
+        return self.config
 
-    def go_back(self):
-        if self.back_stack:
-            prev = self.back_stack.pop()
-            self.navigate(prev, record_history=False)
+    def open_external(self, url):
+        webbrowser.open(url)
 
-    def go_home(self):
-        self.navigate("welcome.tar.go")
+    def resolve_link(self, current_url, href):
+        if href.startswith("rsstrp://"):
+            return {"external": False, "url": href}
+        if href.startswith(("http://", "https://")):
+            return {"external": True, "url": href}
+        site, page = parse_rsstrp(current_url) if current_url else ("welcome.tar.go", "index.md")
+        current_dir = os.path.dirname(page)
+        joined = urllib.parse.urljoin(f"{current_dir}/" if current_dir else "", href).lstrip("/")
+        return {"external": False, "url": f"rsstrp://{site}/{joined}"}
 
-    def navigate(self, url, record_history=True):
-        url = (url or "").strip()
-        if not url:
-            return
-
+    def fetch_page(self, tab_id, url, push_history=True):
         site, page = parse_rsstrp(url)
-
-        if record_history and self.current_site:
-            curr_full = f"rsstrp://{self.current_site}/{self.current_page}".rstrip("/")
-            next_full = f"rsstrp://{site}/{page}".rstrip("/")
-            if curr_full != next_full:
-                self.back_stack.append(curr_full)
-
         node = self.config.get("default_node")
         if not node or node not in self.config.get("nodes", {}):
-            self.js_call("openAddNodeModal()")
+            self._push_ui(open_add_node=True)
             return
 
         node_info = self.config["nodes"][node]
@@ -601,45 +1048,56 @@ class RSSTRPApi:
         branch = node_info.get("branch", "main")
         base_url = RAW_BASE.format(user=user, repo=repo, branch=branch, site=site)
 
-        req_display = f"rsstrp://{site}/{page}" if page else f"rsstrp://{site}"
-        self.set_address(req_display)
-        self.set_status(f"Fetching {req_display} ...")
-
         def worker():
             content, status, resolved_file, raw_url = resolve_github_page(base_url, page)
-            self._finish_navigation(content, status, site, resolved_file, raw_url, user, repo, branch)
+            final_url = f"rsstrp://{site}/{resolved_file}"
 
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _finish_navigation(self, content, status, site, resolved_file, raw_url, user, repo, branch):
-        self.current_site = site
-        self.current_page = resolved_file
-        display_url = f"rsstrp://{site}/{resolved_file}"
-        self.set_address(display_url)
-
-        if status == 200 and content is not None:
-            hist = self.config.setdefault("history", [])
-            if display_url not in hist:
-                hist.insert(0, display_url)
+            if status == 200 and content is not None:
+                hist = self.config.setdefault("history", [])
+                if final_url in hist:
+                    hist.remove(final_url)
+                hist.insert(0, final_url)
                 self.config["history"] = hist[:50]
                 save_config(self.config)
 
-            self.render_page(content, resolved_file, user, repo, branch, site)
-            self.set_status(f"Loaded {display_url}  |  github.com/{user}/{repo} ({branch})")
-        elif status == 404:
-            self.render_error(
-                f"404: File not found\n\n"
-                f"Requested: {display_url}\n"
-                f"GitHub URL: {raw_url}\n\n"
-                f"Make sure the file exists inside sites/{site}/ in your repository."
-            )
-            self.set_status("404 Not Found")
-        else:
-            self.render_error(f"Failed to load\n\n{content or 'Unknown error'}")
-            self.set_status("Error loading page")
+                rendered_html = self.build_page_html(content, resolved_file, base_url)
+                self._push_ui(
+                    tab_id=tab_id,
+                    title=f"{resolved_file} ({site})",
+                    url=final_url,
+                    push_history=push_history,
+                    status=f"Loaded {final_url}  |  github.com/{user}/{repo} ({branch})",
+                    html=rendered_html
+                )
+            elif status == 404:
+                err_html = self.build_error_html(
+                    f"404: File not found\n\n"
+                    f"Requested: {final_url}\n"
+                    f"GitHub URL: {raw_url}\n\n"
+                    f"Make sure the file exists inside sites/{site}/ in your repository."
+                )
+                self._push_ui(
+                    tab_id=tab_id,
+                    title=f"404 - {site}",
+                    url=final_url,
+                    push_history=push_history,
+                    status="404 Not Found",
+                    html=err_html
+                )
+            else:
+                err_html = self.build_error_html(f"Failed to load\n\n{content or 'Unknown error'}")
+                self._push_ui(
+                    tab_id=tab_id,
+                    title="Error",
+                    url=final_url,
+                    push_history=push_history,
+                    status="Error loading page",
+                    html=err_html
+                )
 
-    def render_page(self, content, filename, user, repo, branch, site):
-        base_url = RAW_BASE.format(user=user, repo=repo, branch=branch, site=site)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def build_page_html(self, content, filename, base_url):
         lower_name = filename.lower()
         stripped = content.lstrip().lower()
 
@@ -652,7 +1110,6 @@ class RSSTRPApi:
         )
 
         if is_html:
-            # Inject <base href="..."> so relative CSS, JS, images, and online CDNs load cleanly
             if "<head>" in content.lower():
                 idx = content.lower().find("<head>") + 6
                 final_html = content[:idx] + f'\n<base href="{base_url}">\n' + content[idx:]
@@ -679,24 +1136,11 @@ class RSSTRPApi:
     {LINK_INTERCEPTOR_JS}
 </body>
 </html>"""
+        return final_html
 
-        if self.window:
-            self.window.set_title(f"RSSTRP — {site}/{filename}")
-        self.render_html_to_viewport(final_html)
-
-    def handle_link(self, url):
-        if url.startswith("rsstrp://"):
-            self.navigate(url)
-        elif url.startswith(("http://", "https://")):
-            webbrowser.open(url)
-        else:
-            current_dir = os.path.dirname(self.current_page)
-            joined = urllib.parse.urljoin(f"{current_dir}/" if current_dir else "", url).lstrip("/")
-            self.navigate(f"rsstrp://{self.current_site}/{joined}")
-
-    def render_error(self, msg):
+    def build_error_html(self, msg):
         escaped = html.escape(msg).replace("\n", "<br>")
-        err_html = f"""<!DOCTYPE html>
+        return f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="utf-8">
@@ -704,25 +1148,23 @@ class RSSTRPApi:
 </head>
 <body>
     <div class="error-box">
-        <h2>✗ Error</h2>
+        <h2>&#10007; Error</h2>
         <p>{escaped}</p>
     </div>
 </body>
 </html>"""
-        self.render_html_to_viewport(err_html)
 
 # ── Main ────────────────────────────────────────────────────────────
 
 def main():
     api = RSSTRPApi()
-    window = webview.create_window(
+    webview.create_window(
         "RSSTRP Browser",
         html=SHELL_HTML,
-        width=1060,
-        height=760,
+        maximized=True,
+        background_color="#202124",
         js_api=api
     )
-    api.attach(window)
     webview.start()
 
 if __name__ == "__main__":
